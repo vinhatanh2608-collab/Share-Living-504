@@ -121,3 +121,27 @@ To restore a trusted backup, stop the API, leave the destination Compose databas
 ```
 
 On Linux/macOS run `sh backend/scripts/backup_db.sh --restore PATH --confirm-replace`.
+
+## Onboarding and production operations
+
+- Email recovery needs Redis. Set the SMTP host, sender and STARTTLS credentials in `.env`. In local development without SMTP, read the OTP in the API log. The profile endpoint provides a test hint for direct loopback requests only. The forgot-password response is identical for known and unknown accounts. Leave SMTP unset locally and set `APP_ENV=production` on a public deployment.
+- Share the invite from the web address roommates will actually use. A loopback link opens only on the same device. Configure the web host to serve the SPA for `/join/*`. Group owners can rotate the invite and decide whether users with the link join immediately or wait for approval.
+- Use `/health` or `/api/v1/health` for monitoring. HTTP 503 indicates loss of MySQL or MongoDB. Redis loss reports a degraded response while the API remains available. Set `SENTRY_DSN` and frontend `VITE_SENTRY_DSN` only when monitoring is desired. Frontend DSN changes require a rebuild.
+- Set `BACKUP_S3_BUCKET` plus optional `BACKUP_S3_ENDPOINT`, credentials and prefix to upload backups from the same CLI, PowerShell and shell wrappers. Use a dedicated private bucket or prefix and grant the backup identity upload, list and delete access only to that location. Local archives are retained if the upload fails.
+- Use `deploy/crontab.example` for VPS jobs. Configure a long random `REMINDER_CRON_SECRET` and provide it through the curl config file. Telegram delivery is optional and requires a bot token and an operator-set `users.telegram_chat_id`. Bind only IDs that recipients have agreed to use. The bot must be able to message the recipient.
+- AI quota is per account, resets at midnight in Vietnam and defaults to 30 turns. Redis supplies the shared count. The in-process fallback works during Redis outages and does not survive a restart.
+
+## Live integration checks
+
+Run these commands from `backend`. SMTP and Telegram send a real test message, so use destinations you control. The R2 check only writes and removes its own random object under `_healthcheck/`.
+
+```powershell
+..\.venv\Scripts\python.exe -m scripts.verify_integrations --smtp me@example.com
+..\.venv\Scripts\python.exe -m scripts.verify_integrations --telegram 123456789
+..\.venv\Scripts\python.exe -m scripts.verify_integrations --r2
+..\.venv\Scripts\python.exe -m scripts.verify_integrations --all --smtp me@example.com --telegram 123456789
+```
+
+Configure Gmail with an App Password and TLS on port 587 (STARTTLS) or 465 (implicit TLS). Send `/start` to your Telegram bot before testing. For R2, set `BACKUP_S3_BUCKET`, `BACKUP_S3_ENDPOINT`, the backup S3 credentials and `S3_REGION=auto`.
+
+From the repository root, run `.\scripts\start_mobile_tunnel.ps1` once the backend and frontend are running. Add the exact generated HTTPS origin to the backend `CORS_ORIGINS` array and restart the backend for WebSocket access. Set `VITE_ALLOWED_HOSTS` to a comma-separated list of extra frontend hostnames if needed. To test PWA installation, serve the production build on port 1420 with `npx.cmd vite preview` from the frontend directory. For local receipt storage over a tunnel, use the dedicated `start-public.ps1` signed receipt proxy.

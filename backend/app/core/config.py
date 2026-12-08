@@ -8,7 +8,22 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore", hide_input_in_errors=True, populate_by_name=True)
-    environment: Literal["development", "production"] = "development"
+    environment: Literal["development", "production"] = Field(default="development", validation_alias=AliasChoices("APP_ENV", "ENVIRONMENT"))
+    smtp_host: str = ""
+    smtp_port: int = Field(default=587, ge=1, le=65535)
+    smtp_user: str = ""
+    smtp_password: SecretStr | None = None
+    smtp_from: str = ""
+    smtp_use_tls: bool = True
+    telegram_bot_token: SecretStr | None = None
+    reminder_cron_secret: SecretStr | None = None
+    sentry_dsn: str = ""
+    sentry_environment: str = ""
+    sentry_traces_sample_rate: float = Field(default=0, ge=0, le=1)
+    ai_daily_quota_per_user: int = Field(default=30, ge=1, le=10000)
+    backup_s3_bucket: str = ""
+    backup_s3_prefix: str = "backups"
+    backup_s3_retention_days: int = Field(default=30, ge=1)
     trust_proxy: bool | None = None
     trusted_proxy_ips: list[str] = ["127.0.0.1", "::1"]
     rate_limit_max_keys: int = Field(default=50000, ge=1, le=50000)

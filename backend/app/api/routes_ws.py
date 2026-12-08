@@ -72,6 +72,8 @@ async def websocket(socket: WebSocket):
             except TimeoutError:
                 event = {"type": "heartbeat"}
                 heartbeat_at = loop.time() + 15
+            if event.get("type") == "session_revoked":
+                return
             event_group = event.get("group_id")
             if group_id is not None and event_group != group_id and event.get("type") not in {"heartbeat", "resync"}:
                 continue
@@ -111,7 +113,7 @@ async def websocket(socket: WebSocket):
         if not done:
             await socket.close(code=1008)
         elif tasks[0] in done:
-            await socket.close(code=1011)
+            await socket.close(code=1008)
     except WebSocketDisconnect:
         pass
     except (TimeoutError, SQLAlchemyError):

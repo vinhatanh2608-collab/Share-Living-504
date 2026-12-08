@@ -21,6 +21,15 @@ export type ChatItem = { id: string; created_at: string; sender_id: number } & (
     debtor_id: number; debtor_name?: string | null; creditor_id: number; creditor_name?: string | null; amount: number }[] | null } |
   { kind: "PAYMENT_PROOF"; proof_id: number; creditor_id: number; status: string }
 );
+export type GroupChatEvent = { type: "group_chat"; group_id: number } & (
+  { message: ChatItem } | { draft_id: string; status: "confirmed" | "cancelled" }
+);
+
+export function mergeChatItems(previous: ChatItem[] | undefined, updates: ChatItem[]) {
+  const byId = new Map(previous?.map(item => [item.id, item]));
+  for (const item of updates) byId.set(item.id, item);
+  return [...byId.values()].sort((a, b) => Date.parse(a.created_at) - Date.parse(b.created_at) || a.id.localeCompare(b.id));
+}
 export type Budget = { category: Category; monthly_limit: number; spent: number };
 export type BudgetAction = Omit<Budget, "spent"> & { type: "apply_budget"; month: string };
 export type Summary = { personal: number; group: number; income: number; owed: number; owing: number; overdue: number;
@@ -49,7 +58,7 @@ export function realtimeUpdate(event: unknown) {
   if (notice || ["group_chat", "connected", "resync"].includes(event.type)) return { notice };
 }
 
-export function useResource<T>(path: string | null, revision = 0) {
+export function useResource<T>(path: string | null, revision = 0, merge?: (previous: T | undefined, incoming: T) => T) {
   const [data, setData] = useState<T>();
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(Boolean(path));
@@ -59,14 +68,14 @@ export function useResource<T>(path: string | null, revision = 0) {
     setLoading(true);
     setError("");
     api.get<T>(path, { signal: controller.signal }).then(response => {
-      if (!controller.signal.aborted) setData(response.data);
+      if (!controller.signal.aborted) setData(previous => merge ? merge(previous, response.data) : response.data);
     }).catch(error => {
       if (!controller.signal.aborted) setError(explain(error));
     }).finally(() => {
       if (!controller.signal.aborted) setLoading(false);
     });
     return () => controller.abort();
-  }, [path, revision]);
+  }, [path, revision, merge]);
   return { data, error, loading, setData };
 }
 

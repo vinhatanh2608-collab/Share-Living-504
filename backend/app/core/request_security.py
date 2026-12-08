@@ -45,7 +45,7 @@ class RequestSecurity:
         path = scope["path"].removeprefix("/api/v1").rstrip("/")
         rules = [("api", self.config.api_requests_per_minute, 60)]
         if scope["method"] == "POST":
-            if path in {"/auth/login", "/auth/register"}:
+            if path in {"/auth/login", "/auth/register", "/auth/forgot-password", "/auth/reset-password", "/auth/request-email-otp", "/auth/verify-email"}:
                 rules.append((path, self.config.auth_requests_per_minute, 60))
             elif path in {"/ai-chat/message", "/ai-chat/stream"}:
                 rules.extend((("advisor", self.config.ai_requests_per_minute, 60),
@@ -130,7 +130,7 @@ class RequestSecurity:
             return await reject(400, "HTTPS is required")
         path = scope["path"].removeprefix("/api/v1").rstrip("/")
         receipt = is_receipt_path(path)
-        if path not in {"/health/live", "/health/ready"} and scope["method"] != "OPTIONS":
+        if path not in {"/health", "/health/live", "/health/ready"} and scope["method"] != "OPTIONS":
             retry, rate_headers = await self.retry_after(scope, receipt, cache)
             if login:
                 cooldown = self.failures.remaining(host, monotonic())

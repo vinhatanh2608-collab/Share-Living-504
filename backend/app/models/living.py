@@ -12,6 +12,8 @@ class LivingGroup(Base):
     code: Mapped[str] = mapped_column(String(20), unique=True)
     name: Mapped[str] = mapped_column(String(100))
     owner_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
+    invite_code: Mapped[str | None] = mapped_column(String(20), unique=True)
+    invite_auto_approve: Mapped[bool] = mapped_column(default=False, server_default="0")
     auto_monthly_reminder: Mapped[bool] = mapped_column(default=True, server_default="1")
     reminder_hour: Mapped[int] = mapped_column(default=20, server_default="20")
     last_reminded_period: Mapped[str | None] = mapped_column(String(7))
@@ -214,3 +216,9 @@ class AdvisorOverallBudget(Base):
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), primary_key=True)
     month: Mapped[date] = mapped_column(primary_key=True)
     monthly_limit: Mapped[int] = mapped_column(BigInteger)
+
+
+class ReminderDispatch(Base):
+    __tablename__ = "reminder_dispatches"
+    key: Mapped[str] = mapped_column(String(120), primary_key=True)
+    created_at: Mapped[datetime] = mapped_column(default=now)

@@ -33,6 +33,19 @@ def initialize_mysql_schema(connection):
             connection.execute(text(f"ALTER TABLE living_groups ADD COLUMN {name} {definition}"))
     if "transfer_amount" not in {column["name"] for column in inspector.get_columns("group_payment_proofs")}:
         connection.execute(text("ALTER TABLE group_payment_proofs ADD COLUMN transfer_amount BIGINT NULL"))
+    for table, definitions in {
+        "users": (("email", "VARCHAR(255) NULL"), ("email_verified", "BOOLEAN NOT NULL DEFAULT 0"),
+                  ("telegram_chat_id", "VARCHAR(32) NULL"), ("session_version", "INTEGER NOT NULL DEFAULT 0")),
+        "living_groups": (("invite_code", "VARCHAR(20) NULL"), ("invite_auto_approve", "BOOLEAN NOT NULL DEFAULT 0")),
+    }.items():
+        columns = {column["name"] for column in inspector.get_columns(table)}
+        for name, definition in definitions:
+            if name not in columns:
+                connection.execute(text(f"ALTER TABLE {table} ADD COLUMN {name} {definition}"))
+    for table, column in (("users", "email"), ("living_groups", "invite_code")):
+        unique = inspector.get_unique_constraints(table) + inspector.get_indexes(table)
+        if not any(item.get("column_names") == [column] and item.get("unique", True) for item in unique):
+            connection.execute(text(f"CREATE UNIQUE INDEX uq_{table}_{column} ON {table} ({column})"))
     # create_all skips indexes on tables that already exist.
     for index in PERFORMANCE_INDEXES:
         existing = inspector.get_indexes(index.table.name)

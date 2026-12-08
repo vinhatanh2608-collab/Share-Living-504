@@ -149,3 +149,22 @@ async def run_backup(actor: Actor):
     except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
         logger.warning("Manual database backup failed (%s)", type(exc).__name__)
         raise HTTPException(503, "Backup unavailable. Check the server log.") from None
+
+
+@router.post("/reminders/dispatch-due")
+async def dispatch_due(request: Request):
+    import hmac
+
+    from .deps import authenticate
+    from ..services.reminder_service import dispatch
+
+    state = request.app.state
+    secret = state.config.reminder_cron_secret
+    supplied = request.headers.get("X-Reminder-Secret", "")
+    if not secret or not supplied or not hmac.compare_digest(secret.get_secret_value().encode(), supplied.encode()):
+        auth = request.headers.get("Authorization", "")
+        result = await authenticate(state.resources, auth[7:]) if auth.lower().startswith("bearer ") else None
+        if not result or not is_owner(result[0]):
+            raise HTTPException(403, "Chỉ quản trị viên được gửi nhắc nợ tự động.")
+    count = await dispatch(state.resources, state.ws, state.config, state.http, catch_up=True)
+    return {"dispatched": count}

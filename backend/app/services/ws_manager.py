@@ -16,6 +16,12 @@ class Manager:
         if not group:
             del self.clients[user]
 
+    def revoke(self, user):
+        for queue in self.clients.get(user, ()):
+            while not queue.empty():
+                queue.get_nowait()
+            queue.put_nowait({"type": "session_revoked"})
+
     def publish(self, event, audience=None):
         for user, queues in self.clients.items():
             if audience is None or user in audience:

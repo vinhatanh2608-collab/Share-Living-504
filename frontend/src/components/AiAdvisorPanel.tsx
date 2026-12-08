@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
+import { Send, Sparkles, Trash2 } from "lucide-react";
 import { groupCategoryLabels } from "./GroupBudgetInsights";
 import SanitizedMessage from "./SanitizedMessage";
+import ChatTranscript, { submitChatOnEnter, useChatScroll } from "./ChatTranscript";
 import { api, streamAdvisor } from "../lib/api";
 import { type Advice, type Category, useAction, useResource, vnd } from "../lib/living";
 
@@ -11,11 +13,12 @@ type AgentAction = { id: string; status: "proposed" | "applied" | "undone" } & (
   { tool: "create_group_expense_draft_or_record"; details: { group_id: number; description: string; amount: number; members: { id: number; name: string; amount: number }[] } }
 );
 type Budget = { spent: number; limit: number | null; usage_percent: number | null; previous: number; daily: number };
-type Turn = Advice & { action?: AgentAction; suggestions?: string[]; visual?: {
+type Turn = Advice & { id?: string; created_at?: string; action?: AgentAction; suggestions?: string[]; visual?: {
   budget?: Budget; debts?: { group_id: number; name: string; transfer_count: number; pending_count: number }[];
 } };
 
 const starters = ["Tháng này tôi đã chi bao nhiêu?", "Tháng này nhóm đã chi bao nhiêu?", "Nhóm còn khoản nợ nào?", "Ghi ăn sáng 35k, đổ xăng 50k, mua sách 120k"];
+const timeLabel = new Intl.DateTimeFormat("vi-VN", { dateStyle: "short", timeStyle: "short", timeZone: "Asia/Ho_Chi_Minh" });
 
 function ActionCard({ value, busy, apply }: {
   value: AgentAction; busy: boolean; apply: (value: AgentAction, operation: "confirm" | "undo") => void;
@@ -43,45 +46,70 @@ export default function AiAdvisorPanel({ groupId, revision, reload }: {
   const history = useResource<Turn[]>("/ai-chat/history", revision);
   const action = useAction();
   const inFlight = useRef<AbortController | null>(null);
+  const composer = useRef<HTMLTextAreaElement>(null);
+  const scroll = useChatScroll();
   const [external, setExternal] = useState(false);
+  const [draft, setDraft] = useState("");
+  const [pendingPrompt, setPendingPrompt] = useState("");
   const [partial, setPartial] = useState("");
+  const quota = useResource<{ remaining_quota: number; daily_limit: number }>("/ai-chat/quota", revision);
   const [notice, setNotice] = useState("");
   const [status, setStatus] = useState("");
   useEffect(() => () => inFlight.current?.abort(), []);
 
-  function send(text: string, onSuccess?: () => void) {
-    if (!text.trim() || inFlight.current || action.busy) return;
+  function send(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const prompt = draft.trim();
+    if (!prompt || inFlight.current || action.busy) return;
     const controller = new AbortController();
     inFlight.current = controller;
     void action.run(async () => {
+      scroll.jumpToLatest();
+      setNotice("");
+      setPendingPrompt(prompt);
       setPartial("");
       setStatus("Đang kết nối với Trợ lý…");
-      const timer = window.setTimeout(() => controller.abort(), 40000);
+      let timedOut = false;
+      const timer = window.setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, 40000);
       try {
-        await streamAdvisor({ text: text.trim(), group_id: groupId, use_external: external }, controller.signal,
+        await streamAdvisor({ text: prompt, group_id: groupId, use_external: external }, controller.signal,
           (event, data) => {
+            if (event === "quota") {
+              const { remaining, limit } = data as { remaining: number; limit: number };
+              quota.setData({ remaining_quota: remaining, daily_limit: limit });
+            }
             if (event === "status") setStatus((data as { text: string }).text);
             if (event === "text") setPartial(previous => previous + (data as { text: string }).text);
             if (event === "error") throw new Error((data as { text: string }).text);
             if (event === "done") {
-              history.setData(previous => [...(previous ?? []), data as Turn].slice(-50));
-              onSuccess?.();
-              reload();
+              const result = data as Turn & { remaining_quota?: number; daily_limit?: number };
+              if (result.remaining_quota != null && result.daily_limit != null)
+                quota.setData({ remaining_quota: result.remaining_quota, daily_limit: result.daily_limit });
+              history.setData(previous => result.id && previous?.some(turn => turn.id === result.id)
+                ? previous : [...(previous ?? []), result].slice(-50));
+              setDraft(previous => previous === draft ? "" : previous);
             }
           });
+      } catch (error) {
+        if (timedOut) throw new Error("Trợ lý phản hồi quá lâu. Lịch sử đang được tải lại để kiểm tra kết quả.");
+        throw error;
       } finally {
         window.clearTimeout(timer);
         inFlight.current = null;
+        setPendingPrompt("");
         setPartial("");
         setStatus("");
+        if (!controller.signal.aborted || timedOut) reload();
       }
     });
   }
 
-  function submit(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    const form = event.currentTarget;
-    send(String(new FormData(form).get("prompt") ?? ""), () => form.reset());
+  function fill(prompt: string) {
+    setDraft(prompt);
+    composer.current?.focus();
   }
 
   function apply(value: AgentAction, operation: "confirm" | "undo") {
@@ -95,17 +123,37 @@ export default function AiAdvisorPanel({ groupId, revision, reload }: {
     });
   }
 
-  return <section className="living-stack"><h1>Trợ lý Tài chính Shared Living</h1>
-    <div className="living-buttons">
-      {starters.map(text => <button key={text} className="secondary" disabled={action.busy}
-        onClick={() => send(text)}>{text}</button>)}
-    </div>
-    {notice && <p role="status">{notice}</p>}
-    {(action.error || history.error) && <p role="alert" className="error">{action.error || history.error}</p>}
-    <div className="living-card living-chat">
-      {!history.data?.length && <p>{history.loading ? "Đang tải hội thoại…" : "Hỏi về chi tiêu, ngân sách hoặc các khoản nợ."}</p>}
-      {history.data?.map((turn, i) => <article className="living-message" key={i}>
-        <strong>{turn.prompt}</strong>
+  const latest = history.data?.at(-1);
+  const suggestions = latest?.suggestions?.length ? latest.suggestions : starters;
+  return <section className="chat-panel" aria-labelledby="advisor-chat-title">
+    <header className="chat-heading">
+      <span className="chat-heading-icon"><Sparkles aria-hidden="true" /></span>
+      <div><h1 id="advisor-chat-title">Trợ lý tài chính</h1><p>Chi tiêu, ngân sách và công nợ</p></div>
+      {quota.data && <span className="chat-quota" role="status">Còn {quota.data.remaining_quota}/{quota.data.daily_limit} lượt hôm nay</span>}
+      <button type="button" className="secondary chat-clear" disabled={action.busy || !history.data?.length} onClick={() => {
+        if (window.confirm("Xóa lịch sử hội thoại? Các khoản chi đã lưu vẫn được giữ.")) {
+          void action.run(async () => {
+            await api.delete("/ai-chat/history");
+            history.setData([]);
+            setNotice("Đã xóa hội thoại.");
+            reload();
+          });
+        }
+      }}><Trash2 size={16} aria-hidden="true" /><span>Xóa hội thoại</span></button>
+    </header>
+    <ChatTranscript label="Hội thoại với Trợ lý tài chính" scroll={scroll}>
+      {!history.data?.length && !pendingPrompt && <div className="chat-empty" role="status">
+        {history.loading ? "Đang tải hội thoại…" : history.error ? "Hội thoại chưa tải được." : "Bạn muốn biết gì về chi tiêu của mình?"}
+      </div>}
+      {history.data?.map((turn, i) => <div className="chat-turn" key={turn.id ?? i}>
+        <article data-chat-message className="living-message chat-bubble chat-bubble-own">
+          <header className="chat-message-meta"><strong>Bạn</strong>
+            {turn.created_at && <time dateTime={turn.created_at}>{timeLabel.format(new Date(turn.created_at))}</time>}
+          </header>
+          <p>{turn.prompt}</p>
+        </article>
+        <article data-chat-message className="living-message chat-bubble chat-bubble-assistant">
+        <strong className="chat-message-meta">Trợ lý</strong>
         <SanitizedMessage text={turn.reply} />
         {turn.quick_actions?.map(budget => <button key={budget.category} className="secondary" disabled={action.busy}
           onClick={() => void action.run(async () => {
@@ -125,28 +173,36 @@ export default function AiAdvisorPanel({ groupId, revision, reload }: {
         {turn.visual?.debts && <ul className="group-members">{turn.visual.debts.map(group => <li key={group.group_id} className="pill">
           {group.name} · {group.transfer_count} lượt chuyển · {group.pending_count} biên lai chờ duyệt
         </li>)}</ul>}
-        {i === (history.data?.length ?? 0) - 1 && turn.suggestions?.length
-          ? <div className="living-buttons">{turn.suggestions.map(text => <button className="secondary" key={text}
-            disabled={action.busy} onClick={() => send(text)}>{text}</button>)}</div> : null}
-      </article>)}
-      {status && <p role="status">{status}</p>}
-      {partial && <p className="sanitized-message">{partial}</p>}
-    </div>
-    <form className="living-card form" onSubmit={submit}>
-      <label>Câu hỏi hoặc khoản chi<textarea name="prompt" maxLength={1500} required /></label>
-      <label className="living-check"><input type="checkbox" checked={external} onChange={event => setExternal(event.target.checked)} />
-        Cho phép gửi câu hỏi và ngữ cảnh hội thoại gần đây tới Gemini</label>
-      <div className="living-buttons">
-        <button className="primary" disabled={action.busy}>Gửi</button>
-        <button type="button" className="secondary" disabled={action.busy || !history.data?.length} onClick={() => {
-          if (window.confirm("Xóa lịch sử hội thoại? Các khoản chi đã lưu vẫn được giữ.")) {
-            void action.run(async () => {
-              await api.delete("/ai-chat/history");
-              history.setData([]);
-              reload();
-            });
-          }
-        }}>Xóa hội thoại</button>
+        </article>
+      </div>)}
+      {pendingPrompt && <article data-chat-message className="living-message chat-bubble chat-bubble-own">
+        <strong className="chat-message-meta">Bạn</strong><p>{pendingPrompt}</p>
+      </article>}
+      {(pendingPrompt || status) && <div className="living-message chat-bubble chat-bubble-assistant">
+        <strong className="chat-message-meta">Trợ lý</strong>
+        {status && <p role="status" className="chat-stream-status">{status}</p>}
+        {partial && <p className="sanitized-message">{partial}</p>}
+      </div>}
+    </ChatTranscript>
+    {notice && <p className="chat-feedback notice" role="status">{notice}</p>}
+    {(action.error || history.error) && <p role="alert" className="chat-feedback error">{action.error || history.error}</p>}
+    <form className="chat-compose" onSubmit={send}>
+      <div className="chat-suggestions" aria-label="Câu hỏi gợi ý">
+        {suggestions.map(text => <button key={text} className="secondary" type="button" disabled={action.busy}
+          onClick={() => fill(text)}>{text}</button>)}
+      </div>
+      <label htmlFor="advisor-chat-prompt">Câu hỏi hoặc khoản chi</label>
+      <div className="chat-input-row">
+        <textarea id="advisor-chat-prompt" ref={composer} rows={2} maxLength={1500} required value={draft}
+          placeholder="Ví dụ: Tháng này tôi đã chi bao nhiêu?" onChange={event => setDraft(event.target.value)} onKeyDown={submitChatOnEnter} />
+        <button className="primary chat-send" disabled={action.busy || !draft.trim()}>
+          <Send size={17} aria-hidden="true" />{pendingPrompt ? "Đang gửi…" : "Gửi"}
+        </button>
+      </div>
+      <div className="chat-compose-footer">
+        <label className="chat-external"><input type="checkbox" checked={external} onChange={event => setExternal(event.target.checked)} />
+          Cho phép gửi câu hỏi và ngữ cảnh hội thoại gần đây tới Gemini</label>
+        <span className="chat-keyboard">Enter để gửi · Shift + Enter để xuống dòng</span>
       </div>
     </form>
   </section>;

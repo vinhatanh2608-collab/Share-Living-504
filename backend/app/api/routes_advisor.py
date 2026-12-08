@@ -7,8 +7,9 @@ from uuid import UUID
 from collections import defaultdict
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Literal
+from bson import ObjectId
 
-from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi import APIRouter, HTTPException, Query, Request, Response
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, ValidationError
 from sqlalchemy import case, func, select, union_all
@@ -23,6 +24,7 @@ from ..models.living import GroupBudgetLimit, LivingGroup, Budget, DebtSplit, Gr
 from ..models.mysql_models import now
 from ..services.advisor import provider_reply
 from ..services import ai_advisor_service as agent
+from ..services.ai_quota import consume, current
 from ..services.advisor_intent import gemini_intent, local_intent
 from ..services.chat_expense import normalize
 from ..models.living import AdvisorAction
@@ -207,7 +209,7 @@ def history_filter(uid, session_id):
 
 async def load_history(resources, uid, session_id=None, limit=50):
     rows = await resources.mongo.ai_chat_history.find(history_filter(uid, session_id),
-        {"_id": 0, "user_id": 0, "created_at": 0}).sort("_id", -1).limit(limit).to_list(limit)
+        {"user_id": 0}).sort("_id", -1).limit(limit).to_list(limit)
     ids = [row["action"]["id"] for row in rows if row.get("action")]
     protected = any(row.get("group_scopes") for row in rows)
     if ids or protected:
@@ -222,6 +224,9 @@ async def load_history(resources, uid, session_id=None, limit=50):
             if row.get("action"):
                 row["action"] = current.get(row["action"]["id"])
     for row in rows:
+        row["id"] = str(row.pop("_id"))
+        if row.get("created_at") is not None:
+            row["created_at"] = row["created_at"].replace(tzinfo=timezone.utc).isoformat()
         row.pop("group_scopes", None)
     return list(reversed(rows))
 
@@ -238,7 +243,9 @@ async def clear_advisor_history(request: Request, actor: Actor, session_id: UUID
 
 
 @router.post("/ai-chat/message")
-async def advisor_message(data: Prompt, request: Request, actor: Actor):
+async def advisor_message(data: Prompt, request: Request, actor: Actor, response: Response):
+    quota, headers = await consume(request, actor.id)
+    response.headers.update(headers)
     resources = request.app.state.resources
     async with resources.sql() as sql:
         snapshot = await summarize(sql, actor.id, "month", "combined", include_personal_categories=True)
@@ -249,7 +256,7 @@ async def advisor_message(data: Prompt, request: Request, actor: Actor):
               "source": "provider" if external else "local",
               "metrics": {key: snapshot[key] for key in ("personal", "group", "overdue")}}
     await resources.mongo.ai_chat_history.insert_one({"user_id": actor.id, "created_at": now(), **result})
-    return result
+    return {**result, **quota}
 
 
 class GroupLimitIn(BaseModel):
@@ -426,6 +433,7 @@ async def advisor_stream(data: AgentPrompt, request: Request, actor: Actor):
     if data.group_id is not None:
         async with resources.sql() as sql:
             await approved_member(sql, data.group_id, actor.id)
+    quota, headers = await consume(request, actor.id)
     history = await load_history(resources, actor.id, data.session_id, limit=8)
 
     async def stream():
@@ -438,7 +446,9 @@ async def advisor_stream(data: AgentPrompt, request: Request, actor: Actor):
             turn = {"prompt": data.text, "reply": reply, "quick_actions": [], "source": source,
                     "metrics": {"personal": 0, "group": 0, "overdue": 0}, "action": action,
                     "visual": visual, "suggestions": FOLLOW_UPS}
-            await resources.mongo.ai_chat_history.insert_one({"user_id": actor.id, "created_at": now(),
+            turn_id = ObjectId()
+            created_at = now()
+            await resources.mongo.ai_chat_history.insert_one({"_id": turn_id, "user_id": actor.id, "created_at": created_at,
                 "session_id": str(data.session_id) if data.session_id else None, "group_scopes": group_scopes, **turn})
         except HTTPException as exc:
             yield event("error", {"text": "Bạn không có quyền truy cập dữ liệu này." if exc.status_code in {403, 404}
@@ -458,7 +468,13 @@ async def advisor_stream(data: AgentPrompt, request: Request, actor: Actor):
                 yield event("status", {"text": "Đã chuẩn bị bản nháp để bạn xem lại."})
             yield event("action", action)
         yield event("suggestions", FOLLOW_UPS)
-        yield event("done", turn)
+        yield event("done", {**turn, **quota, "id": str(turn_id),
+                            "created_at": created_at.replace(tzinfo=timezone.utc).isoformat()})
 
     return StreamingResponse(stream(), media_type="text/event-stream",
-                             headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
+                             headers={**headers, "Cache-Control": "no-store", "X-Accel-Buffering": "no"})
+
+
+@router.get("/ai-chat/quota")
+async def advisor_quota(request: Request, actor: Actor):
+    return await current(request, actor.id)

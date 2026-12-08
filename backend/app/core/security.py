@@ -7,10 +7,10 @@ passwords = CryptContext(schemes=["bcrypt"], bcrypt__rounds=12)
 ISSUER = "dormitory-api"
 
 
-def issue(uid: int):
+def issue(uid: int, version: int = 0):
     now = datetime.now(timezone.utc)
     return jwt.encode(
-        {"sub": str(uid), "iat": now, "exp": now + timedelta(minutes=30),
+        {"sub": str(uid), "ver": version, "iat": now, "exp": now + timedelta(minutes=30),
          "iss": ISSUER, "aud": "dorm-desktop", "type": "access"},
         settings().jwt_secret.get_secret_value(), algorithm="HS256",
     )

@@ -1,4 +1,4 @@
-import { defineConfig, type ProxyOptions } from "vite";
+import { defineConfig, loadEnv, type ProxyOptions } from "vite";
 import react from "@vitejs/plugin-react";
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { deploymentURLs, securityPolicy } from "./build-security.mjs";
@@ -16,6 +16,7 @@ export default defineConfig(({ command, mode }) => {
     throw new Error("Invalid Cloudflare Quick Tunnel hostname");
   }
   const proxy: Record<string, ProxyOptions> = {
+    "/health": { target: "http://127.0.0.1:8000" },
     "/api": { target: "http://127.0.0.1:8000" },
     "^/ws(?:[?]|$)": { target: "ws://127.0.0.1:8000", ws: true },
 
@@ -51,11 +52,15 @@ export default defineConfig(({ command, mode }) => {
       });
     };
   }
-  const network = { host: "127.0.0.1", port: 1420, strictPort: true, proxy,
-    allowedHosts: publicHost ? [publicHost] : [] };
-  const policy = (value: string) => publicHost
-    ? value.replace("connect-src 'self'", "connect-src 'self' wss://" + publicHost)
-    : value;
+  const env = loadEnv(mode, process.cwd(), "VITE_");
+  const configured = (env.VITE_ALLOWED_HOSTS ?? "").split(/[,\s]+/).filter(Boolean);
+  if (configured.some(host => !/^\.?[a-z0-9]+(?:[a-z0-9.-]*[a-z0-9])?$/i.test(host))) {
+    throw new Error("VITE_ALLOWED_HOSTS must contain hostnames only");
+  }
+  const allowedHosts = [".loca.lt", ".trycloudflare.com", ...configured, ...(publicHost ? [publicHost] : [])];
+  const network = { host: "127.0.0.1", port: 1420, strictPort: true, proxy, allowedHosts };
+  const policy = (value: string) => value.replace("connect-src 'self'", "connect-src 'self' " +
+    allowedHosts.map(host => "wss://" + (host.startsWith(".") ? "*" : "") + host).join(" "));
   return {
     html: { cspNonce: nonce },
     plugins: [react(), {

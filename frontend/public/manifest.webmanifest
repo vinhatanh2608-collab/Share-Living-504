@@ -1,0 +1,14 @@
+{
+  "id": "/",
+  "name": "Shared Living - Quản lý chi tiêu KTX",
+  "short_name": "Shared Living",
+  "lang": "vi",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "theme_color": "#143e35",
+  "background_color": "#f7f8f5",
+  "icons": [
+    { "src": "/app-icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any maskable" }
+  ]
+}

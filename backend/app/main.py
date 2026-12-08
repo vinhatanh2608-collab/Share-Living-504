@@ -22,20 +22,41 @@ from .core.database import Resources, retry_startup
 from .core.request_security import RequestSecurity, is_receipt_path
 from .core.security import passwords
 from .services.cache_service import CacheService
+from .services.ai_quota import initialize as initialize_quota
 from .services.finance_service import deliver_forever
 from .services.monthly_reminders import monthly_forever
+from .services.reminder_service import run_forever as reminder_forever
 from .services.ws_manager import Manager
 
 logger = logging.getLogger(__name__)
 
 
+def scrub_monitoring(event):
+    for key in ("request", "user", "breadcrumbs", "extra", "message", "logentry", "transaction"):
+        event.pop(key, None)
+    for value in event.get("exception", {}).get("values", []):
+        value.pop("value", None)
+        for frame in value.get("stacktrace", {}).get("frames", []):
+            frame.pop("vars", None)
+    return event
+
+
 @asynccontextmanager
 async def lifespan(app):
     cfg = app.state.config
+    if cfg.sentry_dsn.strip():
+        import sentry_sdk
+
+        sentry_sdk.init(dsn=cfg.sentry_dsn, environment=cfg.sentry_environment or cfg.environment,
+                        traces_sample_rate=cfg.sentry_traces_sample_rate, send_default_pii=False, include_local_variables=False,
+                        max_request_body_size="never",
+                        before_send=lambda event, hint: scrub_monitoring(event),
+                        before_send_transaction=lambda event, hint: scrub_monitoring(event))
     resources = Resources()
     task = None
     monthly_task = None
     backup_task = None
+    reminder_task = None
     cache = CacheService(cfg.redis_url, cfg.redis_namespace)
     app.state.cache = cache
     try:
@@ -75,7 +96,15 @@ async def lifespan(app):
             app.state.advisor_breaker = CircuitBreaker()
             storage_client(False)
             storage_client(True)
-            yield
+            if not app.state.legacy_room:
+                reminder_task = asyncio.create_task(reminder_forever(resources, app.state.ws, cfg, http))
+            try:
+                yield
+            finally:
+                if reminder_task:
+                    reminder_task.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await reminder_task
     finally:
         if backup_task:
             backup_task.cancel()
@@ -103,6 +132,7 @@ def create_app(legacy_room=None, config=None):
     cfg = config or settings()
     app = FastAPI(title="Shared Living API", version="2.0.0", lifespan=lifespan)
     app.state.config = cfg
+    initialize_quota(app.state)
     app.state.legacy_room = cfg.legacy_room if legacy_room is None else legacy_room
     app.state.cors_origins = cfg.cors_origins
     app.include_router(routes_ws.router)
@@ -134,7 +164,7 @@ def create_app(legacy_room=None, config=None):
 
     app.add_middleware(CORSMiddleware, allow_origins=cfg.cors_origins,
                        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
-                       allow_headers=["Authorization", "Content-Type"], expose_headers=["Retry-After"])
+                       allow_headers=["Authorization", "Content-Type"], expose_headers=["Retry-After", "X-AI-Remaining-Quota", "X-AI-Daily-Limit"])
     app.add_middleware(RequestSecurity, config=cfg)
     app.add_middleware(FloodGuard, capacity=cfg.max_inflight_requests, header_limit=cfg.max_header_bytes,
                        cors_origins=cfg.cors_origins)
@@ -183,6 +213,42 @@ def create_app(legacy_room=None, config=None):
         except (TimeoutError, SQLAlchemyError, PyMongoError):
             return JSONResponse({"status": "unavailable", **metrics}, status_code=503)
         return {"status": "ok", **metrics}
+
+    @app.get("/health", include_in_schema=False)
+    @app.get("/api/v1/health", include_in_schema=False)
+    async def deep_health():
+        from time import perf_counter
+
+        resources = getattr(app.state, "resources", None)
+        cache = getattr(app.state, "cache", None)
+
+        async def check(operation):
+            if operation is None:
+                return {"status": "disabled", "latency_ms": None}
+            start = perf_counter()
+            try:
+                async with asyncio.timeout(2):
+                    outcome = await operation()
+                status = "ok" if outcome is not None else "down"
+            except Exception:
+                status = "down"
+            return {"status": status, "latency_ms": round((perf_counter() - start) * 1000, 1)}
+
+        async def mysql():
+            async with resources.sql() as sql:
+                return await sql.scalar(text("SELECT 1"))
+
+        async def mongo():
+            return await resources.mongo.command("ping")
+
+        async def redis():
+            return await cache.call("ping") if cache else None
+
+        values = await asyncio.gather(check(mysql), check(mongo), check(redis if cfg.redis_url else None))
+        services = dict(zip(("mysql", "mongo", "redis"), values))
+        critical = any(services[key]["status"] != "ok" for key in ("mysql", "mongo"))
+        return JSONResponse({"status": "degraded" if any(row["status"] == "down" for row in values) else "ok",
+                             "services": services}, status_code=503 if critical else 200)
 
     return app
 

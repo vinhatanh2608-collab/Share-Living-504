@@ -1,6 +1,6 @@
 import { AxiosError, AxiosHeaders } from "axios";
-import { describe, expect, it } from "vitest";
-import { explain } from "./api";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { explain, streamAdvisor } from "./api";
 
 function failure(status: number, retryAfter?: string) {
   const config = { headers: new AxiosHeaders() };
@@ -22,5 +22,26 @@ describe("service errors", () => {
 
   it("explains temporary service overload in Vietnamese", () => {
     expect(explain(failure(503))).toContain("Dịch vụ đang bận");
+  });
+});
+
+describe("advisor stream", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("delivers text and finalizes when the done event arrives before transport close", async () => {
+    const cancel = vi.fn();
+    const encoder = new TextEncoder();
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode('event: text\ndata: {"text":"Xin '));
+        controller.enqueue(encoder.encode('chào"}\n\nevent: done\ndata: {"id":"1"}\n\n'));
+      },
+      cancel,
+    });
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(body, { headers: { "Content-Type": "text/event-stream" } })));
+    const receive = vi.fn();
+    await streamAdvisor({ text: "Chào" }, new AbortController().signal, receive);
+    expect(receive.mock.calls).toEqual([["text", { text: "Xin chào" }], ["done", { id: "1" }]]);
+    expect(cancel).toHaveBeenCalledOnce();
   });
 });

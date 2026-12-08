@@ -2,6 +2,7 @@
 import { Copy, Settings, Users } from "lucide-react";
 import { api } from "../lib/api";
 import { type Bank, type Group, type Member, useAction, useResource } from "../lib/living";
+import GroupInviteModal from "../components/GroupInviteModal";
 import GroupFund from "../components/GroupFund";
 import GroupBudgetInsights from "../components/GroupBudgetInsights";
 import GroupExpenses from "../components/GroupExpenses";
@@ -11,6 +12,7 @@ export default function GroupHubPage({ groups, active, select, revision, reload,
   groups: Group[]; active: Group | undefined; select: (groupId: number) => void;
   revision: number; reload: () => void; userId: number;
 }) {
+  const [showInvite, setShowInvite] = useState(false);
   const [setup, setSetup] = useState(!active);
   const [notice, setNotice] = useState("");
   const action = useAction(reload);
@@ -49,6 +51,8 @@ export default function GroupHubPage({ groups, active, select, revision, reload,
     {notice && <p className="app-notice" role="status">{notice}</p>}
     {(action.error || directory.error) && <p className="error" role="alert">{action.error || directory.error}</p>}
     {active && <>
+      {active.role === "OWNER" && <button className="secondary" onClick={() => setShowInvite(true)}>Mời bạn cùng phòng</button>}
+      {showInvite && <GroupInviteModal groupId={active.id} close={() => setShowInvite(false)} />}
       <GroupBudgetInsights group={active} revision={revision} reload={reload} />
       <div className="living-card living-row"><label className="living-check">
         <input type="checkbox" role="switch" checked={active.auto_monthly_reminder ?? true}

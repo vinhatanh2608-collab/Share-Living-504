@@ -14,6 +14,7 @@ Ids = Annotated[list[Annotated[int, Field(strict=True, gt=0)]], Field(min_length
 
 
 class Register(Login):
+    email: str | None = Field(default=None, max_length=255, pattern=r"^[^\s@]+@[^\s@]+\.[^\s@]+$")
     username: str = Field(pattern=r"^[a-zA-Z0-9_.-]{3,64}$")
     password: str = Field(min_length=12, max_length=72)
     full_name: Name

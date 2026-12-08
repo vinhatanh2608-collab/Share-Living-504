@@ -1,0 +1,6 @@
+# Install with crontab -e after replacing paths. Keep the reminder header in a 0600 curl config.
+CRON_TZ=Asia/Ho_Chi_Minh
+0 2 * * * cd /srv/shared-living/backend && BACKUP_PYTHON=/srv/shared-living/.venv/bin/python sh scripts/backup_db.sh --daily
+0 3 * * * cd /srv/shared-living/backend && ../.venv/bin/python -m app.scripts.archive_old_data
+0 9 1 * * curl --fail --silent --show-error --max-time 60 --config /etc/shared-living/reminders.curl --request POST https://shared-living.example.com/api/v1/reminders/dispatch-due
+# reminders.curl: header = "X-Reminder-Secret: <same value as REMINDER_CRON_SECRET>"

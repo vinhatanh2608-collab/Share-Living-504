@@ -2,8 +2,9 @@ import asyncio
 from datetime import date, datetime, timedelta, timezone
 from secrets import token_hex
 
+from pydantic import BaseModel
 from fastapi import APIRouter, HTTPException, Query, Request
-from sqlalchemy import select
+from sqlalchemy import func, select
 from ..models.archive import PersonalHistory, personal_archive
 from sqlalchemy.exc import IntegrityError
 
@@ -47,7 +48,8 @@ async def register(data: Register, request: Request):
         encoded = await asyncio.to_thread(passwords.hash, data.password)
     try:
         async with request.app.state.resources.sql.begin() as sql:
-            user = User(username=data.username.lower(), name=data.full_name, password_hash=encoded)
+            user = User(username=data.username.lower(), name=data.full_name, password_hash=encoded,
+                        email=data.email.lower() if data.email else None)
             sql.add(user)
             await sql.flush()
             result = {"id": user.id, "username": user.username, "name": user.name}
@@ -238,3 +240,65 @@ async def save_budget(data: BudgetIn, request: Request, actor: Actor):
         else:
             sql.add(Budget(user_id=actor.id, **data.model_dump()))
     return data
+
+
+class InviteSettings(BaseModel):
+    auto_approve: bool | None = None
+
+
+async def invite_owner(sql, group_id, actor_id):
+    group = await sql.get(LivingGroup, group_id, with_for_update=True)
+    await approved_member(sql, group_id, actor_id, lock=True)
+    if group is None or group.owner_id != actor_id:
+        raise HTTPException(403, "Chỉ chủ nhóm được quản lý liên kết mời.")
+    return group
+
+
+@router.get("/groups/{group_id}/invite")
+async def get_invite(group_id: int, request: Request, actor: Actor):
+    async with request.app.state.resources.sql.begin() as sql:
+        group = await invite_owner(sql, group_id, actor.id)
+        if not group.invite_code:
+            group.invite_code = f"SL-{token_hex(8).upper()}"
+        return {"invite_code": group.invite_code, "auto_approve": group.invite_auto_approve}
+
+
+@router.post("/groups/{group_id}/invite/rotate")
+async def rotate_invite(group_id: int, request: Request, actor: Actor, data: InviteSettings | None = None):
+    async with request.app.state.resources.sql.begin() as sql:
+        group = await invite_owner(sql, group_id, actor.id)
+        group.invite_code = f"SL-{token_hex(8).upper()}"
+        if data and data.auto_approve is not None:
+            group.invite_auto_approve = data.auto_approve
+        return {"invite_code": group.invite_code, "auto_approve": group.invite_auto_approve}
+
+
+@router.get("/groups/join/{invite_code}")
+async def invite_preview(invite_code: str, request: Request):
+    async with request.app.state.resources.sql() as sql:
+        result = (await sql.execute(select(LivingGroup, User.name).join(User, User.id == LivingGroup.owner_id)
+                  .where(LivingGroup.invite_code == invite_code.upper()))).first()
+        if not result:
+            raise HTTPException(404, "Liên kết mời không còn hiệu lực.")
+        group, owner = result
+        count = await sql.scalar(select(func.count()).select_from(GroupMember).where(
+            GroupMember.group_id == group.id, GroupMember.status == "APPROVED"))
+        return {"name": group.name, "member_count": count, "creator_name": owner}
+
+
+@router.post("/groups/join/{invite_code}")
+async def join_invite(invite_code: str, request: Request, actor: Actor):
+    async with request.app.state.resources.sql.begin() as sql:
+        group = await sql.scalar(select(LivingGroup).where(
+            LivingGroup.invite_code == invite_code.upper()).with_for_update())
+        if group is None:
+            raise HTTPException(404, "Liên kết mời không còn hiệu lực.")
+        member = await sql.get(GroupMember, (group.id, actor.id), with_for_update=True)
+        if member is None:
+            member = GroupMember(group_id=group.id, user_id=actor.id,
+                                 status="APPROVED" if group.invite_auto_approve else "PENDING")
+            sql.add(member)
+        result = group_view(group, member)
+    request.app.state.ws.publish({"type": "group_join_requested" if member.status == "PENDING"
+        else "group_membership_updated", "group_id": group.id}, [group.owner_id, actor.id])
+    return result

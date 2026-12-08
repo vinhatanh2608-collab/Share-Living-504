@@ -19,7 +19,7 @@ async def authenticate(resources, token):
         return None
     async with resources.sql() as sql:
         user = await sql.get(User, uid)
-        return (user, payload["exp"]) if user and user.active else None
+        return (user, payload["exp"]) if user and user.active and payload.get("ver", 0) == user.session_version else None
 
 
 async def current_user(request: Request, auth: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)]):

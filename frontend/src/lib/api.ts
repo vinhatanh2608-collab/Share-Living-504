@@ -7,14 +7,22 @@ import { safeDisplayUrl } from "./safeUrl";
 
 const webOrigin = typeof window !== "undefined" && /^https?:$/.test(window.location.protocol)
   ? window.location.origin : "http://127.0.0.1:8000";
-export const baseUrl = ((import.meta.env.VITE_PUBLIC_PROXY === "1" ? "" : import.meta.env.VITE_API_URL?.trim()) || `${isTauri() ? "http://127.0.0.1:8000" : webOrigin}/api/v1`).replace(/\/+$/, "");
-function defaultWsUrl() {
-  const url = new URL("/ws", baseUrl);
+const loopback = ["localhost", "127.0.0.1", "[::1]"];
+const remoteHttps = webOrigin.startsWith("https:") && !loopback.includes(new URL(webOrigin).hostname);
+function configuredEndpoint(value?: string) {
+  const endpoint = value?.trim();
+  if (!endpoint || import.meta.env.VITE_PUBLIC_PROXY === "1") return undefined;
+  if (remoteHttps && loopback.includes(new URL(endpoint).hostname)) return undefined;
+  return endpoint;
+}
+export const baseUrl = (configuredEndpoint(import.meta.env.VITE_API_URL) ||
+  `${isTauri() ? "http://127.0.0.1:8000" : webOrigin}/api/v1`).replace(/\/+$/, "");
+export function realtimeUrl() {
+  const override = configuredEndpoint(import.meta.env.VITE_WS_URL);
+  if (override) return override;
+  const url = new URL("/ws", remoteHttps ? webOrigin : baseUrl);
   url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
   return url.href;
-}
-export function realtimeUrl() {
-  return (import.meta.env.VITE_PUBLIC_PROXY === "1" ? "" : import.meta.env.VITE_WS_URL?.trim()) || defaultWsUrl();
 }
 let access: string | null = null;
 let unauthorized = () => {};
@@ -98,6 +106,11 @@ export async function streamAdvisor(payload: object, signal: AbortSignal, receiv
     body: JSON.stringify(payload),
   });
   if (response.status === 401 && token && token === access) unauthorized();
+  const remaining = response.headers.get("X-AI-Remaining-Quota");
+  const limit = response.headers.get("X-AI-Daily-Limit");
+  if (remaining !== null && limit !== null) receive("quota", { remaining: Number(remaining), limit: Number(limit) });
+  if (response.status === 429 && remaining === "0")
+    throw new Error("Bạn đã dùng hết lượt hỏi Trợ lý hôm nay. Hãy thử lại vào ngày mai.");
   if (!response.ok) throw new Error(serviceError(response.status, response.headers.get("Retry-After"))
     ?? "Không thể mở cuộc trò chuyện. Vui lòng thử lại.");
   if (!response.body || !response.headers.get("content-type")?.startsWith("text/event-stream"))
@@ -106,7 +119,6 @@ export async function streamAdvisor(payload: object, signal: AbortSignal, receiv
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let pending = "";
-  let complete = false;
   try {
     while (true) {
       const { value, done } = await reader.read();
@@ -118,11 +130,11 @@ export async function streamAdvisor(payload: object, signal: AbortSignal, receiv
         const data = /^data: (.+)$/m.exec(part)?.[1];
         if (!name || !data) continue;
         receive(name, JSON.parse(data));
-        if (name === "done") complete = true;
+        if (name === "done") return;
       }
       if (done) break;
     }
-    if (!complete) throw new Error("Kết nối bị gián đoạn. Hãy tải lại lịch sử trước khi thử lại.");
+    throw new Error("Kết nối bị gián đoạn. Lịch sử đang được tải lại để kiểm tra kết quả.");
   } finally {
     await reader.cancel().catch(() => {});
     reader.releaseLock();

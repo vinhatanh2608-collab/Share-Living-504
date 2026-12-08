@@ -83,6 +83,29 @@ def mysql_dump(target, services, config):
                      str(url.port or 3306), "--user", url.username or "", "--", url.database], target, env)
 
 
+def upload_offsite(path, config, *, client=None):
+    bucket = config.get("BACKUP_S3_BUCKET")
+    if not bucket:
+        return False
+    if client is None:
+        import boto3
+        from botocore.config import Config
+
+        client = boto3.client("s3", endpoint_url=config.get("BACKUP_S3_ENDPOINT") or config.get("S3_ENDPOINT"),
+            aws_access_key_id=config.get("BACKUP_S3_ACCESS_KEY") or config.get("S3_ACCESS_KEY"),
+            aws_secret_access_key=config.get("BACKUP_S3_SECRET_KEY") or config.get("S3_SECRET_KEY"),
+            region_name=config.get("S3_REGION") or "us-east-1",
+            config=Config(connect_timeout=4, read_timeout=15, retries={"total_max_attempts": 2}))
+    prefix = (config.get("BACKUP_S3_PREFIX") or "backups").strip("/") + "/"
+    cutoff = datetime.now(timezone.utc) - timedelta(days=int(config.get("BACKUP_S3_RETENTION_DAYS") or 30))
+    client.upload_file(str(path), bucket, prefix + path.name)
+    for page in client.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=prefix + "shared_living_"):
+        for obj in page.get("Contents", []):
+            if ARCHIVE.fullmatch(obj["Key"][len(prefix):]) and obj["LastModified"] < cutoff:
+                client.delete_object(Bucket=bucket, Key=obj["Key"])
+    return True
+
+
 def create_backup(directory=BACKUPS, *, daily=False):
     config = {**dotenv_values(BACKEND / ".env"), **os.environ}
     days = int(config.get("BACKUP_RETENTION_DAYS") or 14)
@@ -134,10 +157,19 @@ def create_backup(directory=BACKUPS, *, daily=False):
                 if archive.testzip() is not None:
                     raise ValueError("ZIP integrity check failed")
             (tmp / name).replace(directory / name)
+        offsite = "disabled"
+        if config.get("BACKUP_S3_BUCKET"):
+            try:
+                upload_offsite(directory / name, config)
+                offsite = "uploaded"
+            except Exception as exc:
+                logger.warning("Off-site backup failed (%s); local archive retained", type(exc).__name__)
+                offsite = "failed"
         prune(directory, now, days)
         for item in archives(directory)[keep:]:
             (directory / item["filename"]).unlink(missing_ok=True)
-        return {"filename": name, "timestamp": stamp.isoformat(), "size": (directory / name).stat().st_size}
+        result = {"filename": name, "timestamp": stamp.isoformat(), "size": (directory / name).stat().st_size}
+        return {**result, "offsite": offsite} if offsite != "disabled" else result
 
 
 async def backup_forever():

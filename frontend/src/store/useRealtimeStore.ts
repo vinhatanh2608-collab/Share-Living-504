@@ -1,11 +1,19 @@
 import { create } from "zustand";
 import { realtimeUrl } from "../lib/api";
 import { notify } from "../lib/notify";
+import type { GroupChatEvent } from "../lib/living";
 import type { Event, User } from "../types/api";
 import { useRoomStore } from "./useRoomStore";
 
 type Connection = "offline" | "connecting" | "online";
 export const useRealtimeStore = create<{ status: Connection; notes: number; error: string }>(() => ({ status: "offline", notes: 0, error: "" }));
+const groupChatListeners = new Set<(event: GroupChatEvent) => void>();
+
+export function subscribeGroupChat(listener: (event: GroupChatEvent) => void) {
+  groupChatListeners.add(listener);
+  return () => { groupChatListeners.delete(listener); };
+}
+
 export function connectRealtime(token: string, user: User, receive?: (event: unknown) => void) {
   let socket: WebSocket | undefined;
   let retry: ReturnType<typeof setTimeout>;
@@ -42,8 +50,9 @@ export function connectRealtime(token: string, user: User, receive?: (event: unk
     connection.onmessage = message => {
       if (stopped || typeof message.data !== "string") return;
       try {
-        const event = JSON.parse(message.data) as Event;
+        const event = JSON.parse(message.data) as Event | GroupChatEvent;
         watch(45000);
+        if (event.type === "group_chat") groupChatListeners.forEach(listener => listener(event));
         if (receive) {
           if (event.type === "connected") useRealtimeStore.setState({ status: "online" });
           if (event.type === "heartbeat") attempts = 0;
