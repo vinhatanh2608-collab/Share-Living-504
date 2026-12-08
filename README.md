@@ -29,8 +29,11 @@ if (!(Test-Path .env)) { Copy-Item .env.example .env }
 docker compose up -d --wait
 if (!(Test-Path ..\.venv\Scripts\python.exe)) { py -3 -m venv ..\.venv }
 ..\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
+..\.venv\Scripts\python.exe -m alembic upgrade head
 ..\.venv\Scripts\python.exe -m uvicorn app.main:app --reload --host 127.0.0.1 --port 8000 --no-proxy-headers --timeout-keep-alive 5 --limit-concurrency 200 --limit-max-requests 5000 --backlog 512 --no-access-log
 ```
+
+See [database migrations](backend/README.md#database-migrations) before upgrading an existing database.
 
 Open a second terminal at the repository root for the frontend.
 

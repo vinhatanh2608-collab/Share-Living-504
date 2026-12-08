@@ -1,9 +1,15 @@
 **
 !Dockerfile
+!Dockerfile.backup
 !requirements.txt
+!alembic.ini
+!migrations/
+!migrations/**/
+!migrations/**/*.py
 !app/
 !app/**/
 !app/**/*.py
 !scripts/
 !scripts/seed.py
 !scripts/backup_db.py
+!scripts/restore_db.py

@@ -119,18 +119,6 @@ def test_invite_join_and_rotate(client):
     assert client.post(endpoint + "/rotate", headers=other).status_code == 403
 
 
-def test_health_distinguishes_optional_and_primary_failures(client):
-    client.app.state.resources.mongo.command = AsyncMock(return_value={"ok": 1})
-    client.app.state.cache = SimpleNamespace(call=AsyncMock(return_value=True), rate=AsyncMock(return_value=None))
-    healthy = client.get("/health")
-    assert healthy.status_code == 200 and healthy.json()["status"] == "ok"
-    client.app.state.cache.call.return_value = None
-    optional_failure = client.get("/api/v1/health")
-    assert optional_failure.status_code == 200 and optional_failure.json()["services"]["redis"]["status"] == "down"
-    client.app.state.resources.mongo.command.side_effect = OSError("offline")
-    assert client.get("/health").status_code == 503
-
-
 def test_daily_ai_limit_for_both_chat_transports(client):
     _, auth = account(client, "quota-owner")
     _, other = account(client, "quota-other")
@@ -156,7 +144,7 @@ def test_daily_ai_limit_survives_redis_outage_after_rejection(client):
     assert client.post(root + "/message", headers=auth, json={"text": "Chi tieu"}).status_code == 429
 
 
-def test_monthly_reminders_skip_settled_debts_and_retry_only_failed_channels(client, monkeypatch):
+def test_monthly_reminders_skip_settled_debts_and_retry_only_failed_channels(client, monkeypatch, caplog):
     uid, auth = account(client, "monthly-retry")
     group = client.post("/api/v1/groups", headers=auth, json={"name": "Monthly reminders"}).json()
     resources = client.app.state.resources
@@ -170,10 +158,10 @@ def test_monthly_reminders_skip_settled_debts_and_retry_only_failed_channels(cli
                                     transfers=[{"debtor_id": uid}]))
 
     client.portal.call(setup)
-    balances = AsyncMock(return_value={"transfers": []})
+    balances = AsyncMock(return_value={group["id"]: {"transfers": []}})
     email = AsyncMock(side_effect=[False, True])
     telegram = AsyncMock(return_value=True)
-    monkeypatch.setattr(reminder_service, "simplify_group", balances)
+    monkeypatch.setattr(reminder_service, "simplify_groups", balances)
     monkeypatch.setattr(reminder_service, "send_email", email)
     monkeypatch.setattr(reminder_service, "telegram", telegram)
     cfg = settings().model_copy(update={"smtp_host": "smtp.invalid", "telegram_bot_token": SecretStr("123:abc")})
@@ -184,12 +172,14 @@ def test_monthly_reminders_skip_settled_debts_and_retry_only_failed_channels(cli
     assert dispatch() == 0
     email.assert_not_awaited()
     telegram.assert_not_awaited()
-    balances.return_value = {"transfers": [{"debtor_id": uid}]}
+    balances.return_value = {group["id"]: {"transfers": [{"debtor_id": uid}]}}
     assert dispatch() == 1
     assert dispatch() == 1
     assert dispatch() == 0
     assert email.await_count == 2
     telegram.assert_awaited_once()
+    failure, = [record for record in caplog.records if getattr(record, "job", None) == "email"]
+    assert (failure.group_id, failure.user_id, failure.exc) == (group["id"], uid, "delivery_returned_false")
 
 
 def test_offsite_backup_prunes_only_older_matching_keys(tmp_path):
@@ -201,8 +191,11 @@ def test_offsite_backup_prunes_only_older_matching_keys(tmp_path):
         {"Key": "private/shared_living_20260101_020000.zip", "LastModified": old},
         {"Key": "private/shared_living_other.zip", "LastModified": old},
     ]}]
+    store.get_paginator.return_value.paginate.return_value[0]["Contents"].append(
+        {"Key": f"private/{path.name}", "LastModified": datetime.now(timezone.utc)})
     assert upload_offsite(path, {"BACKUP_S3_BUCKET": "test", "BACKUP_S3_PREFIX": "private",
-                                 "BACKUP_S3_RETENTION_DAYS": "30"}, client=store)
-    store.upload_file.assert_called_once_with(str(path), "test", f"private/{path.name}")
+                                 "BACKUP_KEEP_DAILY": "1", "BACKUP_KEEP_WEEKLY": "0"}, client=store)
+    store.upload_file.assert_called_once_with(str(path), "test", f"private/{path.name}",
+                                             ExtraArgs={"ServerSideEncryption": "AES256"})
     store.delete_object.assert_called_once_with(Bucket="test", Key="private/shared_living_20260101_020000.zip")
     assert not upload_offsite(path, {}, client=store)

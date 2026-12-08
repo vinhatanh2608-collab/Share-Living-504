@@ -76,6 +76,11 @@ export function explain(error: unknown) {
     const detail: unknown = error.response?.data?.detail;
     const path = error.config?.url ?? "";
     if (path.startsWith("/groups") || path === "/users/me/bank-info") {
+      if (detail === "Group fund balance cannot exceed 1,000,000,000,000 VND.")
+        return "Số dư quỹ không được vượt quá 1.000.000.000.000 đồng.";
+      if (detail === "Group fund balance cannot be negative.") return "Số dư quỹ không được âm.";
+      if (detail === "Payment total cannot exceed 1,000,000,000,000 VND. Select fewer debts.")
+        return "Mỗi lần thanh toán tối đa 1.000.000.000.000 đồng. Hãy chọn ít khoản nợ hơn.";
       if (detail === "Group code not found") return "Không tìm thấy nhóm có mã mời này.";
       if (detail === "The creditor has not configured VietQR") return "Chủ nợ chưa thiết lập VietQR. Bạn vẫn có thể nộp ảnh xác minh.";
       if (detail === "Invalid receipt image") return "Ảnh biên lai không hợp lệ. Hãy chọn ảnh JPEG, PNG hoặc WebP khác.";

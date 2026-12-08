@@ -1,4 +1,7 @@
 ﻿from datetime import datetime, timedelta, timezone
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
@@ -37,6 +40,115 @@ def snapshot(client, group_id):
         async with client.app.state.resources.sql() as sql:
             return await simplify_group(sql, group_id)
     return client.portal.call(read)
+
+
+@pytest.mark.parametrize("client", ["file"], indirect=True)
+@pytest.mark.parametrize("same_upload", [True, False])
+def test_slow_receipt_rechecks_after_competing_group_write(client, household, monkeypatch, same_upload):
+    from app.api import routes_group_finance as finance
+
+    base, _, people = household
+    debtor_id, debtor = people[1]
+    expense(client, base, people[0][1], 100, participants=[debtor_id])
+    debt, = client.get(f"{base}/debts", headers=debtor).json()
+    payload = {"debt_ids": [debt["id"]], "upload_id": str(uuid4())}
+    competing = {**payload, "upload_id": payload["upload_id"] if same_upload else str(uuid4())}
+    uploading, release = Event(), Event()
+    locked = set()
+    real_lock = finance.lock_group
+
+    async def lock(*args):
+        await real_lock(*args)
+        locked.add(asyncio.current_task())
+
+    async def finalize(*args):
+        assert asyncio.current_task() not in locked
+        if not uploading.is_set():
+            uploading.set()
+            assert await asyncio.to_thread(release.wait, 10)
+            return "slow-object"
+        return "winner-object"
+
+    discard = AsyncMock()
+    monkeypatch.setattr(finance, "lock_group", lock)
+    monkeypatch.setattr(finance, "finalize", finalize)
+    monkeypatch.setattr(finance, "discard_finalized", discard)
+    with ThreadPoolExecutor(2) as pool:
+        slow = pool.submit(client.post, f"{base}/proofs", headers=debtor, json=payload)
+        try:
+            assert uploading.wait(5)
+            fast = pool.submit(client.post, f"{base}/proofs", headers=debtor, json=competing)
+            winner = fast.result(timeout=5)
+            assert winner.status_code == 201, winner.text
+        finally:
+            release.set()
+        result = slow.result(timeout=5)
+    if same_upload:
+        assert result.status_code == 201
+        assert result.json() == winner.json()
+    else:
+        assert result.status_code == 409
+    discard.assert_awaited_once_with("slow-object")
+    assert client.get(f"{base}/debts", headers=debtor).json()[0]["status"] == "PENDING"
+
+    async def stored_proofs():
+        from sqlalchemy import select
+
+        async with client.app.state.resources.sql() as sql:
+            return list(await sql.scalars(select(finance.GroupProof.object_key)))
+
+    assert client.portal.call(stored_proofs) == ["winner-object"]
+
+
+def test_fund_amount_and_balance_boundaries(client, household):
+    from app.schemas.living import MAX_VND
+
+    base, _, people = household
+    owner = people[0][1]
+    fund = f"{base}/fund"
+
+    def deposit(amount):
+        return client.post(f"{fund}/deposit", headers=owner, json={"amount": amount})
+
+    def adjust(amount):
+        return client.post(f"{fund}/adjustment", headers=owner, json={"amount": amount, "note": "Correction"})
+
+    bad = deposit(MAX_VND + 1)
+    assert bad.status_code == 422
+    assert bad.json()["detail"][0]["type"] == "less_than_equal"
+    assert adjust(-MAX_VND - 1).status_code == 422
+    assert deposit(MAX_VND).status_code == 201
+    assert deposit(1).status_code == 409
+    assert adjust(1).status_code == 409
+    assert client.get(fund, headers=owner).json()["balance"] == MAX_VND
+    assert adjust(-MAX_VND).status_code == 201
+    assert adjust(-1).status_code == 409
+    assert adjust(MAX_VND).status_code == 201
+
+
+def test_large_debt_is_payable_in_capped_installments(client, household):
+    from app.schemas.living import MAX_VND
+
+    base, _, people = household
+    (creditor_id, creditor), (debtor_id, debtor), *_ = people
+    for amount in (MAX_VND, 100):
+        expense(client, base, creditor, amount, participants=[debtor_id])
+    selection = {"transfer": {"creditor_id": creditor_id, "amount": MAX_VND}}
+    qr = f"{base}/debts/qr"
+    invalid = {"transfer": {**selection["transfer"], "amount": MAX_VND + 1}}
+    assert client.post(qr, headers=debtor, json=invalid).status_code == 422
+    debts = client.get(f"{base}/debts", headers=debtor).json()
+    assert client.post(qr, headers=debtor, json={"debt_ids": [row["id"] for row in debts]}).status_code == 422
+    quote = client.post(qr, headers=debtor, json=selection)
+    assert quote.status_code == 200 and quote.json()["amount"] == MAX_VND
+    bad_reminder = client.post(f"{base}/debts/remind", headers=creditor,
+                               json={"debtor_id": debtor_id, "amount": MAX_VND + 1})
+    assert bad_reminder.status_code == 422
+    with patch("app.api.routes_group_finance.finalize", AsyncMock(return_value="receipts/installment")):
+        proof = client.post(f"{base}/proofs", headers=debtor, json={**selection, "upload_id": str(uuid4())})
+        assert proof.status_code == 201, proof.text
+    remainder = client.post(qr, headers=debtor, json={"transfer": {"creditor_id": creditor_id, "amount": 100}})
+    assert remainder.status_code == 200 and remainder.json()["amount"] == 100
 
 
 def test_mixed_contributions_reconcile_to_bill(client, household):
@@ -127,3 +239,45 @@ def test_monthly_trigger_is_idempotent(client, household):
     assert client.portal.call(due, february - timedelta(minutes=1)) == 0
     assert client.portal.call(due, february) == 1
     assert client.portal.call(due, february) == 0
+
+
+def test_monthly_query_count_is_constant_within_a_chunk(client, household, monkeypatch):
+    from sqlalchemy import event
+    from app.services.monthly_reminders import LOCAL, run_due
+
+    base, _, people = household
+    (owner_id, owner), (debtor_id, debtor), *_ = people
+    expense(client, base, owner, 100, participants=[debtor_id])
+    resources = client.app.state.resources
+    collection = resources.mongo.group_messages
+    bulk_write = AsyncMock(wraps=collection.bulk_write)
+    monkeypatch.setattr(collection, "bulk_write", bulk_write)
+    engine = resources.sql.kw["bind"].sync_engine
+    statements = []
+
+    def count(connection, cursor, statement, parameters, context, executemany):
+        statements.append(statement)
+
+    def run(at, expected):
+        bulk_write.reset_mock()
+        event.listen(engine, "before_cursor_execute", count)
+        try:
+            assert client.portal.call(run_due, resources, client.app.state.ws, at) == expected
+            return len(statements)
+        finally:
+            event.remove(engine, "before_cursor_execute", count)
+            statements.clear()
+            bulk_write.assert_awaited_once()
+
+    one = run(datetime(2028, 1, 31, 22, tzinfo=LOCAL), 1)
+    for index in range(4):
+        root = "/api/v1/groups"
+        group = client.post(root, headers=owner, json={"name": f"Extra {index}"}).json()
+        path = f"{root}/{group['id']}"
+        client.post(f"{root}/join", headers=debtor, json={"group_code": group["code"]}).raise_for_status()
+        client.patch(f"{path}/members/{debtor_id}", headers=owner, json={"status": "APPROVED"}).raise_for_status()
+        for uid, headers in ((owner_id, owner), (debtor_id, debtor)):
+            client.put(f"{path}/members/me/qr", headers=headers, json={"bank_bin": "970436",
+                       "bank_account_no": f"0000{uid}", "bank_account_name": "TEST MEMBER"}).raise_for_status()
+        expense(client, path, owner, 100, participants=[debtor_id])
+    assert run(datetime(2028, 2, 29, 22, tzinfo=LOCAL), 5) == one

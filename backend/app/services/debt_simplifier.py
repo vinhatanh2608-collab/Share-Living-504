@@ -31,13 +31,23 @@ def dong(amount):
     return f"{amount:,}".replace(",", ".") + "đ"
 
 
+BALANCE_CHUNK = 100
+
+
 async def simplify_group(sql, group_id, *, period_bounds=None):
-    members = (await sql.execute(select(User.id, User.name).join(GroupMember, GroupMember.user_id == User.id)
-        .where(GroupMember.group_id == group_id, GroupMember.status == "APPROVED").order_by(User.id))).all()
-    totals = {uid: dict(user_id=uid, name=name, total_contributed=0, total_share=0, total_settled=0)
-              for uid, name in members}
+    return (await simplify_groups(sql, [group_id], period_bounds=period_bounds))[group_id]
+
+
+async def simplify_groups(sql, group_ids, *, period_bounds=None):
+    if not group_ids:
+        return {}
+    members = defaultdict(list)
+    for gid, uid, name in await sql.execute(select(GroupMember.group_id, User.id, User.name)
+            .join(GroupMember, GroupMember.user_id == User.id).where(
+                GroupMember.group_id.in_(group_ids), GroupMember.status == "APPROVED").order_by(User.id)):
+        members[gid].append((uid, name))
     from_pool = select(GroupFundTransaction.id).where(GroupFundTransaction.expense_id == GroupHistory.id).exists()
-    expense_query = select(GroupHistory).where(GroupHistory.group_id == group_id, ~from_pool)
+    expense_query = select(GroupHistory).where(GroupHistory.group_id.in_(group_ids), ~from_pool)
     if period_bounds:
         start, end = period_bounds
         expense_query = expense_query.where(GroupHistory.created_at >= start, GroupHistory.created_at < end)
@@ -48,10 +58,24 @@ async def simplify_group(sql, group_id, *, period_bounds=None):
     by_expense = defaultdict(list)
     for split in await sql.scalars(select(DebtHistory).where(DebtHistory.expense_id.in_(matching))):
         by_expense[split.expense_id].append(split)
+    expenses = defaultdict(list)
+    for expense in await sql.scalars(expense_query):
+        expenses[expense.group_id].append(expense)
+    proofs = defaultdict(list)
+    if not period_bounds:
+        for proof in await sql.scalars(select(GroupProof).where(
+                GroupProof.group_id.in_(group_ids), GroupProof.transfer_amount.is_not(None),
+                GroupProof.status.in_(("PAID", "PENDING")))):
+            proofs[proof.group_id].append(proof)
+    return {gid: summarize_group(members[gid], expenses[gid], shares, by_expense, proofs[gid]) for gid in group_ids}
+
+
+def summarize_group(members, expenses, shares, by_expense, proofs):
+    totals = {uid: dict(user_id=uid, name=name, total_contributed=0, total_share=0, total_settled=0)
+              for uid, name in members}
     reserved = defaultdict(int)
     pending = {}
     original_count = 0
-    expenses = await sql.scalars(expense_query)
     for expense in expenses:
         rows = by_expense[expense.id]
         distribution = shares[expense.id]
@@ -78,9 +102,6 @@ async def simplify_group(sql, group_id, *, period_bounds=None):
                                               creditor_id=expense.creditor_id, amount=0))
                     card["amount"] += row.amount
         original_count += len(match_balances(balances))
-    proofs = [] if period_bounds else await sql.scalars(select(GroupProof).where(
-        GroupProof.group_id == group_id, GroupProof.transfer_amount.is_not(None),
-        GroupProof.status.in_(("PAID", "PENDING"))))
     for proof in proofs:
         for uid, delta in ((proof.debtor_id, proof.transfer_amount), (proof.creditor_id, -proof.transfer_amount)):
             if uid in totals:

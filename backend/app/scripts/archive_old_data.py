@@ -13,7 +13,6 @@ async def run(args):
     year = cutoff.year - 1
     cutoff = cutoff.replace(year=year, day=min(cutoff.day, calendar.monthrange(year, cutoff.month)[1]))
     try:
-        await resources.initialize_schema()
         personal = group = 0
         for _ in range(args.max_batches):
             a, b = await archive_batch(resources, cutoff, args.batch_size)

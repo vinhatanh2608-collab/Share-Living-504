@@ -30,6 +30,10 @@ class Collection:
     async def replace_one(self, selector, row, *, upsert):
         self.rows = [item for item in self.rows if item["_id"] != selector["_id"]] + [dict(row)]
 
+    async def bulk_write(self, operations, *, ordered):
+        for operation in operations:
+            await self.replace_one(operation._filter, operation._doc, upsert=operation._upsert)
+
     def find(self, selector, projection=None):
         def matches(item, conditions):
             for key, value in conditions.items():
@@ -71,9 +75,12 @@ class Cursor:
 
 
 @pytest.fixture
-def client():
+def client(request, tmp_path):
     app = create_app(legacy_room=False)
-    engine = create_async_engine("sqlite+aiosqlite://")
+    url = "sqlite+aiosqlite://"
+    if getattr(request, "param", None) == "file":
+        url = f"sqlite+aiosqlite:///{tmp_path / 'living.db'}"
+    engine = create_async_engine(url)
 
     @asynccontextmanager
     async def lifespan(_app):
@@ -133,8 +140,12 @@ def test_group_workflow_scopes_qr_chat_and_receipts_to_members(client):
         for headers in (owner, member):
             assert client.put("/api/v1/users/me/bank-info", headers=headers, json=bank).json() == bank
             assert client.put(f"{path}/members/me/qr", headers=headers, json=bank).json() == bank
-        expense = client.post(f"{path}/expenses", headers=owner, json=body)
-        assert expense.status_code == 201, expense.text
+        with client.websocket_connect("/ws", subprotocols=["bearer", member["Authorization"].split()[1]]) as member_socket:
+            assert member_socket.receive_json()["type"] == "connected"
+            expense = client.post(f"{path}/expenses", headers=owner, json=body)
+            assert expense.status_code == 201, expense.text
+            assert member_socket.receive_json() == {"type": "group_expense_updated", "group_id": group["id"],
+                                                   "funded_by_pool": False}
         assert client.post(f"{path}/expenses", headers=owner, json=body).json() == expense.json()
         ledger = client.get(f"{path}/expenses", headers=member).json()
         assert ledger[0]["creditor_id"] == owner_id
@@ -282,6 +293,43 @@ def test_websocket_requires_authentication(client):
     assert error.value.code == 1008
 
 
+def test_websocket_only_accepts_subprotocol_token(client, caplog):
+    import jwt
+    from starlette.websockets import WebSocketDisconnect
+    from app.core.config import settings
+    from app.core.security import claims
+
+    _, headers = account(client, "socket-transport")
+    token = headers["Authorization"].split()[1]
+    payload = claims(token)
+    expired = jwt.encode({**payload, "iat": payload["iat"] - 3600, "exp": payload["iat"] - 1},
+                         settings().jwt_secret.get_secret_value(), algorithm="HS256")
+    for path, credentials in [(f"/ws?token={token}", {}), ("/ws", {"headers": headers}),
+                              ("/ws", {"subprotocols": ["bearer", "invalid"]}),
+                              ("/ws", {"subprotocols": ["bearer", expired]})]:
+        with pytest.raises(WebSocketDisconnect) as closed:
+            with client.websocket_connect(path, **credentials) as socket:
+                socket.receive_json()
+        assert closed.value.code == 1008
+    with client.websocket_connect("/ws", subprotocols=["bearer", token]) as socket:
+        assert socket.accepted_subprotocol == "bearer"
+        assert socket.receive_json() == {"type": "connected"}
+    assert token not in caplog.text
+    assert expired not in caplog.text
+
+
+def test_renew_requires_a_valid_access_token(client):
+    from app.core.security import claims
+
+    user_id, headers = account(client, "session-renewal")
+    assert client.post("/api/v1/auth/renew").status_code == 401
+    response = client.post("/api/v1/auth/renew", headers=headers)
+    assert response.status_code == 200
+    payload = claims(response.json()["access_token"])
+    assert payload["sub"] == str(user_id)
+    assert payload["exp"] - payload["iat"] == 30 * 60
+
+
 def test_registration_validation_does_not_echo_password(client):
     password = "onewordonlylowercase"
     response = client.post("/api/v1/auth/register", json={
@@ -368,7 +416,7 @@ def test_group_events_are_checked_at_websocket_delivery(client):
     _, owner = account(client, "event-owner")
     outsider_id, outsider = account(client, "event-outsider")
     group = client.post("/api/v1/groups", headers=owner, json={"name": "Event group"}).json()
-    with client.websocket_connect("/ws", headers=outsider) as socket:
+    with client.websocket_connect("/ws", subprotocols=["bearer", outsider["Authorization"].split()[1]]) as socket:
         assert socket.receive_json()["type"] == "connected"
         manager = client.app.state.ws
         socket.portal.call(manager.publish, {"type": "group_chat", "group_id": group["id"]}, [outsider_id])
@@ -406,29 +454,6 @@ def test_monthly_summary_reuses_grouped_personal_spending(client):
     assert "at 25% of its monthly limit" in result.json()["reply"]
     assert len(personal_queries) == 1
 
-
-
-def test_performance_indexes_are_added_to_existing_tables():
-    from sqlalchemy import create_engine, inspect
-    from app.core.database import initialize_mysql_schema
-    from app.models.living import PERFORMANCE_INDEXES
-
-    engine = create_engine("sqlite://")
-    try:
-        with engine.begin() as connection:
-            Base.metadata.create_all(connection)
-            connection.exec_driver_sql("ALTER TABLE group_payment_proofs DROP COLUMN note")
-            for index in PERFORMANCE_INDEXES:
-                index.drop(connection)
-            initialize_mysql_schema(connection)
-            initialize_mysql_schema(connection)
-            assert "note" in {col["name"] for col in inspect(connection).get_columns("group_payment_proofs")}
-            for index in PERFORMANCE_INDEXES:
-                existing = {item["name"]: item["column_names"]
-                            for item in inspect(connection).get_indexes(index.table.name)}
-                assert existing[index.name] == [column.name for column in index.columns]
-    finally:
-        engine.dispose()
 
 
 def test_group_chat_cursor_keeps_tie_order_and_group_scope(client):

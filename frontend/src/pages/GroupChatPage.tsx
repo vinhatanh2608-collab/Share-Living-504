@@ -41,7 +41,6 @@ export default function GroupChatPage({ group, userId, revision, reload }: {
     void action.run(async () => {
       await api.post(`${path}/${cancel ? "cancel" : "confirm"}-expense/${id}`);
       setCompleted(previous => ({ ...previous, [id]: cancel ? "cancelled" : "confirmed" }));
-      reload();
     });
   }
   const items = messages.data ?? [];
@@ -56,7 +55,6 @@ export default function GroupChatPage({ group, userId, revision, reload }: {
       setDraft(previous => previous === draft ? "" : previous);
       scroll.jumpToLatest();
       setData(previous => mergeChatItems(previous, [data]));
-      reload();
     }).finally(() => setSending(false));
   }
   return <section className="chat-panel" aria-labelledby="group-chat-title">
@@ -64,7 +62,7 @@ export default function GroupChatPage({ group, userId, revision, reload }: {
       <span className="chat-heading-icon"><MessageCircle aria-hidden="true" /></span>
       <div><h1 id="group-chat-title">{group.name}</h1><p>Trò chuyện nhóm</p></div>
       <span className="chat-connection" data-online={connection === "online"} role="status">
-        {connection === "online" ? "Đang cập nhật trực tiếp" : connection === "connecting" ? "Đang kết nối…" : "Cập nhật định kỳ"}
+        {connection === "online" ? "Đang cập nhật trực tiếp" : connection === "connecting" ? "Đang kết nối…" : "Mất kết nối trực tiếp"}
       </span>
     </header>
     {realtimeError && <p className="chat-feedback notice" role="status">{realtimeError}</p>}

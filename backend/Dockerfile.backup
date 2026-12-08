@@ -1,0 +1,14 @@
+FROM mongo:7-jammy
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends mysql-client python3-venv \
+    && rm -rf /var/lib/apt/lists/* \
+    && python3 -m venv /opt/backup \
+    && /opt/backup/bin/pip install --no-cache-dir 'boto3>=1.37,<2' 'SQLAlchemy>=2,<2.1' 'python-dotenv>=1,<2' \
+    && command -v mysqldump && command -v mongodump && command -v mongorestore \
+    && install -d -o 10001 -g 10001 -m 0700 /archives
+WORKDIR /app
+COPY scripts/backup_db.py scripts/restore_db.py ./scripts/
+USER 10001:10001
+ENTRYPOINT ["/opt/backup/bin/python", "-m", "scripts.backup_db"]
+CMD ["--schedule"]

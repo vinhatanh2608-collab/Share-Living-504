@@ -75,6 +75,17 @@ export default defineConfig(({ command, mode }) => {
       },
     }],
     preview: network,
+    build: {
+      manifest: true,
+      rollupOptions: {
+        output: {
+          manualChunks(id) {
+            if (id.includes("/node_modules/recharts/")) return "recharts";
+          },
+          onlyExplicitManualChunks: true,
+        },
+      },
+    },
     server: { ...network, headers: {
       "Content-Security-Policy": `${policy(securityPolicy(urls, process.env.SHARED_LIVING_DESKTOP_DEV === "1", nonce))}; frame-ancestors 'none'`,
     } },

@@ -52,6 +52,15 @@ class PersonalTransaction(Base):
     spent_at: Mapped[date]
 
 
+class PersonalExpenseRequest(Base):
+    __tablename__ = "personal_expense_requests"
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    key: Mapped[str] = mapped_column(String(36), primary_key=True)
+    request_hash: Mapped[str] = mapped_column(String(64))
+    result_id: Mapped[int | None]
+    expires_at: Mapped[datetime] = mapped_column(index=True)
+
+
 class Budget(Base):
     __tablename__ = "monthly_budgets"
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), primary_key=True)

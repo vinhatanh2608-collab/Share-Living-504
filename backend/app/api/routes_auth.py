@@ -1,5 +1,6 @@
 import asyncio
-from fastapi import APIRouter, HTTPException, Query, Request
+from asyncio import sleep
+from fastapi import APIRouter, HTTPException, Query, Request, Response
 from sqlalchemy import or_, select
 from sqlalchemy.exc import IntegrityError
 from pydantic import BaseModel, Field, field_validator
@@ -8,7 +9,7 @@ from ..schemas.living import Register
 from ..core.security import issue, passwords
 from ..models.mysql_models import User
 from ..schemas.auth import Login, Token, Profile, VietQR
-from ..services.cache_service import cached
+from ..services.cache_service import cached, login_failures
 from .deps import Actor, is_owner
 
 router = APIRouter(prefix="/auth", tags=["auth"])
@@ -17,15 +18,33 @@ legacy_router = APIRouter(prefix="/auth", tags=["legacy room"])
 
 @router.post("/login", response_model=Token)
 async def login(data: Login, request: Request):
-    username = data.username if request.app.state.legacy_room else data.username.lower()
-    async with request.app.state.resources.sql() as sql:
+    state = request.app.state
+    username = data.username if state.legacy_room else data.username.lower()
+    cache = getattr(state, "cache", None)
+    budget = state.config.auth_requests_per_minute
+
+    async def track(action):
+        return await login_failures(cache, state.config.redis_namespace, username, action, budget)
+
+    failures = await track("count")
+    if failures >= budget:
+        await sleep(0.25 * 2 ** min(3, failures - budget))
+    async with state.resources.sql() as sql:
         user = await sql.scalar(select(User).where(User.username == username))
-    candidate = user.password_hash if user else request.app.state.dummy_password
-    async with request.app.state.login_slots:
+    candidate = user.password_hash if user else state.dummy_password
+    async with state.login_slots:
         valid = await asyncio.to_thread(passwords.verify, data.password, candidate)
     if not user or not user.active or not valid:
+        await track("record")
         raise HTTPException(401, "Invalid credentials")
+    await track("reset")
     return Token(access_token=issue(user.id, user.session_version))
+
+
+@router.post("/renew", response_model=Token)
+async def renew(actor: Actor, response: Response):
+    response.headers["Cache-Control"] = "no-store"
+    return Token(access_token=issue(actor.id, actor.session_version))
 
 
 @router.get("/me")

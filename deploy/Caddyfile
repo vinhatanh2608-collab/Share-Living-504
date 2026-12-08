@@ -22,6 +22,8 @@
 			max_size 6MB
 		}
 		reverse_proxy 127.0.0.1:8000 {
+			health_uri /health/live
+			health_timeout 2s
 			header_up -CF-Connecting-IP
             header_up X-Forwarded-For {remote_host}
             header_up X-Forwarded-Proto {scheme}

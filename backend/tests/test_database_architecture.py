@@ -14,7 +14,7 @@ from app.core.database import Resources
 from app.models.archive import debt_archive, group_archive, personal_archive
 from app.models.living import DebtSplit, GroupExpense, PersonalTransaction
 from app.services.archive_service import archive_batch
-from app.services.cache_service import CacheService
+from app.services.cache_service import LOGIN_FAILURES, CacheService
 from test_living import account, client  # noqa: F401
 
 
@@ -36,7 +36,9 @@ class InMemoryRedis:
         assert 0 < ttl <= 60
         return await self.set(key, value)
 
-    async def eval(self, *_):
+    async def eval(self, script, *_):
+        if script == LOGIN_FAILURES:
+            return 0
         # This fixture tests cache integration independently from the Lua counter.
         raise ConnectionError("Redis is unavailable for counters")
 

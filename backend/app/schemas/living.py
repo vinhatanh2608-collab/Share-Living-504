@@ -8,7 +8,8 @@ from ..core.request_security import RECEIPT_LIMIT
 from .auth import Login
 
 Category = Literal["FOOD", "TRANSPORT", "HOUSING", "STUDY", "ENTERTAINMENT", "OTHER"]
-Money = Annotated[int, Field(strict=True, gt=0, le=10**12)]
+MAX_VND = 10**12
+Money = Annotated[int, Field(strict=True, gt=0, le=MAX_VND)]
 Name = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
 Ids = Annotated[list[Annotated[int, Field(strict=True, gt=0)]], Field(min_length=1, max_length=25)]
 
@@ -73,7 +74,7 @@ class BudgetIn(BaseModel):
         return value
 
 
-WholeDong = Annotated[int, Field(ge=0, le=10**12)]
+WholeDong = Annotated[int, Field(ge=0, le=MAX_VND)]
 
 
 class ParticipantIn(BaseModel):
@@ -133,7 +134,7 @@ class FundDeposit(BaseModel):
 
 
 class FundAdjustment(BaseModel):
-    amount: int = Field(ge=-(10**12), le=10**12, strict=True)
+    amount: int = Field(ge=-MAX_VND, le=MAX_VND, strict=True)
     note: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=250)]
 
     @field_validator("amount")
@@ -160,12 +161,12 @@ class DebtSelection(BaseModel):
 
 class ReminderTransfer(BaseModel):
     debtor_id: int = Field(strict=True, gt=0)
-    amount: int = Field(strict=True, gt=0, le=2**63 - 1)
+    amount: Money
 
 
 class TransferIn(BaseModel):
     creditor_id: int = Field(strict=True, gt=0)
-    amount: int = Field(strict=True, gt=0, le=2**63 - 1)
+    amount: Money
 
 
 class ReceiptIn(BaseModel):

@@ -1,7 +1,5 @@
 ﻿import asyncio
 import csv
-import logging
-import subprocess
 from datetime import datetime, timedelta, timezone
 from io import BytesIO, StringIO
 from typing import Annotated, Literal
@@ -23,7 +21,6 @@ from ..models.mysql_models import User
 from ..services.debt_simplifier import simplify_group
 from ..services.monthly_reminders import LOCAL, project_monthly, queue_month
 
-logger = logging.getLogger(__name__)
 router = APIRouter(tags=["group-reminders"])
 
 
@@ -140,15 +137,11 @@ async def list_backups(actor: Actor):
     return await asyncio.to_thread(all_backups)
 
 
-@router.post("/system/backups/run", status_code=201)
+@router.post("/system/backups/run", status_code=410, deprecated=True)
 async def run_backup(actor: Actor):
     if not is_owner(actor):
         raise HTTPException(403, "Server owner required")
-    try:
-        return await asyncio.to_thread(backup_db.create_backup)
-    except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
-        logger.warning("Manual database backup failed (%s)", type(exc).__name__)
-        raise HTTPException(503, "Backup unavailable. Check the server log.") from None
+    raise HTTPException(410, "Run manual backups through the dedicated backup service.")
 
 
 @router.post("/reminders/dispatch-due")

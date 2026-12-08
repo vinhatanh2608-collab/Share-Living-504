@@ -1,7 +1,7 @@
 ﻿import { useState } from "react";
 import Modal from "./Modal";
 import { api } from "../lib/api";
-import { useAction, useResource, vnd } from "../lib/living";
+import { MAX_VND, useAction, useResource, vnd } from "../lib/living";
 
 type Fund = { balance: number; entries: { id: number; user_id: number; amount: number;
   tx_type: "deposit" | "expense_deduction" | "adjustment"; note: string | null; created_at: string }[] };
@@ -14,6 +14,7 @@ export default function GroupFund({ groupId, revision, reload, names }: {
   const path = `/groups/${groupId}`;
   const fund = useResource<Fund>(`${path}/fund`, revision);
   const action = useAction(reload);
+  const remaining = Math.min(MAX_VND, Math.max(0, MAX_VND - (fund.data?.balance ?? 0)));
   const [panel, setPanel] = useState<"deposit" | "history">();
   const [period, setPeriod] = useState(new Intl.DateTimeFormat("sv-SE", {
     timeZone: "Asia/Ho_Chi_Minh", year: "numeric", month: "2-digit",
@@ -37,7 +38,7 @@ export default function GroupFund({ groupId, revision, reload, names }: {
     {fund.loading && <p role="status">Đang tải số dư quỹ…</p>}
     {fund.error && <p className="error" role="alert">{fund.error}</p>}
     <div className="living-buttons">
-      <button className="primary" onClick={() => setPanel("deposit")}>Nạp quỹ</button>
+      <button className="primary" disabled={remaining === 0} onClick={() => setPanel("deposit")}>Nạp quỹ</button>
       <button className="secondary" onClick={() => setPanel("history")}>Lịch sử quỹ</button>
     </div>
     <form className="living-stack" onSubmit={event => { event.preventDefault(); void download("xlsx"); }}>
@@ -58,10 +59,11 @@ export default function GroupFund({ groupId, revision, reload, names }: {
           setPanel(undefined);
         });
       }}>
-        <label>Số tiền (đồng)<input name="amount" type="number" inputMode="numeric" required min={1} max={10**12} /></label>
+        <label>Số tiền (đồng)<input name="amount" type="number" inputMode="numeric" required min={1} max={remaining} step={1} /></label>
+        <p>Tối đa có thể nạp: {vnd(remaining)}</p>
         <label>Ghi chú<textarea name="note" maxLength={250} /></label>
         {action.error && <p className="error" role="alert">{action.error}</p>}
-        <button className="primary" disabled={action.busy}>Ghi khoản nạp</button>
+        <button className="primary" disabled={action.busy || remaining === 0}>Ghi khoản nạp</button>
       </form>
     </Modal>}
     {panel === "history" && <Modal title="Lịch sử quỹ" close={() => setPanel(undefined)}>

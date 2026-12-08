@@ -3,6 +3,7 @@ starlette>=0.40,<2
 uvicorn[standard]>=0.34,<1
 pydantic-settings>=2.8,<3
 SQLAlchemy[asyncio]>=2.0,<2.1
+alembic>=1.16,<2
 aiomysql>=0.2,<1
 cryptography>=44
 motor>=3.7,<4

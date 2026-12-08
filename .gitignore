@@ -9,3 +9,4 @@ backend/backups/
 *.sql
 *.sql.gz
 *.archive.gz
+/backend/.env.container

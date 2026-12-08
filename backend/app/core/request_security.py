@@ -5,6 +5,7 @@ from .rate_limit import LoginCooldown, RateLimiter, identity, resolve_proxy
 from math import ceil
 from re import fullmatch
 from time import monotonic, time
+from urllib.parse import parse_qsl, urlencode
 
 from starlette.datastructures import Headers, MutableHeaders
 from starlette.responses import JSONResponse
@@ -45,7 +46,7 @@ class RequestSecurity:
         path = scope["path"].removeprefix("/api/v1").rstrip("/")
         rules = [("api", self.config.api_requests_per_minute, 60)]
         if scope["method"] == "POST":
-            if path in {"/auth/login", "/auth/register", "/auth/forgot-password", "/auth/reset-password", "/auth/request-email-otp", "/auth/verify-email"}:
+            if path in {"/auth/login", "/auth/renew", "/auth/register", "/auth/forgot-password", "/auth/reset-password", "/auth/request-email-otp", "/auth/verify-email"}:
                 rules.append((path, self.config.auth_requests_per_minute, 60))
             elif path in {"/ai-chat/message", "/ai-chat/stream"}:
                 rules.extend((("advisor", self.config.ai_requests_per_minute, 60),
@@ -69,6 +70,13 @@ class RequestSecurity:
         kind = scope["type"]
         if kind not in {"http", "websocket"}:
             return await self.app(scope, receive, send)
+        if kind == "websocket" and scope.get("query_string"):
+            # Uvicorn uses this same scope when logging the upgrade path.
+            groups = [(key, value if fullmatch(r"[0-9]{1,10}", value) else "invalid")
+                      for key, value in parse_qsl(scope["query_string"].decode("ascii", "replace"), keep_blank_values=True)
+                      if key == "group_id"]
+            scope["query_string"] = urlencode(groups).encode("ascii")
+        peer = (scope.get("client") or ("unknown",))[0]
         scope = resolve_proxy(scope, self.networks)
         production = self.config.environment == "production"
         # Only the ASGI server may promote the scheme after validating the proxy peer.
@@ -126,7 +134,9 @@ class RequestSecurity:
                     raise
                 await reject(504, "Request processing timed out")
 
-        if (production or self.config.force_https) and not secure:
+        local_live = (scope["method"] == "GET" and scope["path"] == "/health/live"
+                      and peer in {"127.0.0.1", "::1"} and host == peer)
+        if (production or self.config.force_https) and not secure and not local_live:
             return await reject(400, "HTTPS is required")
         path = scope["path"].removeprefix("/api/v1").rstrip("/")
         receipt = is_receipt_path(path)

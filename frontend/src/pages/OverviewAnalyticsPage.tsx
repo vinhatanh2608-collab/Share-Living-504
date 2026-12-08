@@ -1,9 +1,25 @@
-import { useRef, useState, type FormEvent } from "react";
-import { Bar, BarChart, CartesianGrid, Cell, Legend, Pie, PieChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
+import { lazy, Suspense, useRef, useState, type FormEvent } from "react";
 import { api } from "../lib/api";
 import { categories, localDate, type Group, type Member, type Summary, useAction, useResource, vnd } from "../lib/living";
 
-const colors = ["#1d796b", "#e38a58", "#4776b5", "#9578ad", "#cead45", "#638453"];
+const CategoryChart = lazy(() => import("../components/charts/CategoryChart"));
+const BudgetChart = lazy(() => import("../components/charts/BudgetChart"));
+const ShareChart = lazy(() => import("../components/charts/ShareChart"));
+const chartLabels = { category: "Spending by category", budget: "Spending and budget", shares: "Personal spending and group share" };
+type Chart = keyof typeof chartLabels;
+
+function ChartSkeleton() {
+  return <div role="status" aria-label="Loading chart">
+    <svg width="100%" height="240" viewBox="0 0 420 240" aria-hidden="true">
+      <g fill="currentColor" opacity=".12">
+        <rect x="45" y="110" width="60" height="100" rx="6" />
+        <rect x="135" y="55" width="60" height="155" rx="6" />
+        <rect x="225" y="80" width="60" height="130" rx="6" />
+        <rect x="315" y="30" width="60" height="180" rx="6" />
+      </g>
+    </svg>
+  </div>;
+}
 type Entry = { id: number; category: string; note: string; type: "EXPENSE" | "INCOME"; amount: number; spent_at: string };
 type Shared = { id: number; title: string; category: string; amount: number };
 
@@ -16,10 +32,13 @@ export default function OverviewAnalyticsPage({ group, revision, reload, configu
 }) {
   const [period, setPeriod] = useState("month");
   const [scope, setScope] = useState("combined");
+  const [chart, setChart] = useState<Chart>("category");
+  const activeChart = chart === "shares" && scope !== "combined" ? "category" : chart;
   const [custom, setCustom] = useState(false);
   const [selected, setSelected] = useState<number[]>([]);
   const [editing, setEditing] = useState<Entry>();
   const pending = useRef<{ body: string; id: string }>();
+  const pendingPersonal = useRef<{ body: string; id: string }>();
   const report = useResource<Summary>(`/analytics/summary?period=${period}&scope=${scope}`, revision);
   const personal = useResource<Entry[]>("/personal-expenses", revision);
   const directory = useResource<Member[]>(group ? `/groups/${group.id}/members` : null, revision);
@@ -35,7 +54,12 @@ export default function OverviewAnalyticsPage({ group, revision, reload, configu
     const payload = { ...data, amount: Number(data.amount) };
     void action.run(async () => {
       if (editing) await api.put(`/personal-expenses/${editing.id}`, payload);
-      else await api.post("/personal-expenses", payload);
+      else {
+        const body = JSON.stringify(payload);
+        if (pendingPersonal.current?.body !== body) pendingPersonal.current = { body, id: crypto.randomUUID() };
+        await api.post("/personal-expenses", payload, { headers: { "Idempotency-Key": pendingPersonal.current.id } });
+        pendingPersonal.current = undefined;
+      }
       setEditing(undefined);
       form.reset();
     });
@@ -88,35 +112,20 @@ export default function OverviewAnalyticsPage({ group, revision, reload, configu
           ["I owe", summary.owing], ["Owed to me", summary.owed]] as const).map(([label, value]) =>
           <div className="living-card" key={label}><p>{label}</p><strong>{vnd(value)}</strong></div>)}
       </div>
-      <div className="living-grid">
-        <div className="living-card"><h2>Spending by category</h2>
-          {summary.categories.length ? <ResponsiveContainer width="100%" height={240}>
-            <PieChart><Pie data={summary.categories} dataKey="amount" nameKey="category" innerRadius={47} outerRadius={78}>
-              {summary.categories.map((row, i) => <Cell key={row.category} fill={colors[i % colors.length]} />)}
-            </Pie><Tooltip formatter={value => vnd(Number(value))} /><Legend /></PieChart>
-          </ResponsiveContainer> : <p>No spending in this range.</p>}
-        </div>
-        <div className="living-card"><h2>Spending and budget</h2>
-          <ResponsiveContainer width="100%" height={240}><BarChart data={summary.trend}>
-            <CartesianGrid strokeDasharray="3 3" vertical={false} />
-            <XAxis dataKey="date" tickFormatter={value => String(value).slice(5)} />
-            <YAxis tickFormatter={value => new Intl.NumberFormat("vi-VN", { notation: "compact" }).format(Number(value))} />
-            <Tooltip formatter={value => vnd(Number(value))} /><Legend />
-            <Bar dataKey="spending" name="Spending" fill={colors[0]} /><Bar dataKey="budget" name="Budget" fill={colors[1]} />
-          </BarChart></ResponsiveContainer>
-        </div>
-      </div>
-      {scope === "combined" && <div className="living-card"><h2>Personal spending and group share</h2>
-        <ResponsiveContainer width="100%" height={170}>
-          <BarChart layout="vertical" data={[{ name: "Personal", amount: summary.personal },
-            { name: "Group share", amount: summary.group }]}>
-            <XAxis type="number" tickFormatter={value => new Intl.NumberFormat("vi-VN", { notation: "compact" }).format(Number(value))} />
-            <YAxis type="category" dataKey="name" width={90} />
-            <Tooltip formatter={value => vnd(Number(value))} />
-            <Bar dataKey="amount" name="Spending" fill={colors[0]} />
-          </BarChart>
-        </ResponsiveContainer>
-      </div>}
+      <section className="living-card">
+        <label>Chart <select value={activeChart} onChange={event => setChart(event.target.value as Chart)}>
+          <option value="category">{chartLabels.category}</option>
+          <option value="budget">{chartLabels.budget}</option>
+          {scope === "combined" && <option value="shares">{chartLabels.shares}</option>}
+        </select></label>
+        <h2>{chartLabels[activeChart]}</h2>
+        <Suspense fallback={<ChartSkeleton />}>
+          {activeChart === "category" && (summary.categories.length ?
+            <CategoryChart categories={summary.categories} /> : <p>No spending in this range.</p>)}
+          {activeChart === "budget" && <BudgetChart trend={summary.trend} />}
+          {activeChart === "shares" && <ShareChart personal={summary.personal} group={summary.group} />}
+        </Suspense>
+      </section>
       {!!summary.budgets.length && <div className="living-card"><h2>Monthly limits</h2>
         {summary.budgets.map(row => <div className="living-budget" key={row.category}>
           <label>{row.category} · {vnd(row.spent)} of {vnd(row.monthly_limit)}

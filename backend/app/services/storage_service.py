@@ -221,6 +221,13 @@ async def finalize(user_id, namespace, upload_id, types, limit):
         raise HTTPException(503, "Object storage unavailable") from exc
 
 
+async def discard_finalized(key):
+    try:
+        await storage_call(lambda: client(False).delete_object(Bucket=settings().s3_bucket, Key=key))
+    except (HTTPException, ClientError, BotoCoreError) as exc:
+        logger.warning("Could not delete unreferenced receipt (%s)", type(exc).__name__)
+
+
 async def download(key, *, namespace=None, user_id=None):
     match = RECEIPT_KEY.fullmatch(key) if isinstance(key, str) else None
     if match and namespace == f"group-receipts/{match[1]}" and isinstance(user_id, int) and user_id > 0:

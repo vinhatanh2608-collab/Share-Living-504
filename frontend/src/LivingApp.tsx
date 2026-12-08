@@ -14,6 +14,8 @@ import LoginRegisterPage from "./pages/LoginRegisterPage";
 import SmartDebtsAndQrPage from "./pages/SmartDebtsAndQrPage";
 import { useAuthStore } from "./store/useAuthStore";
 import { connectRealtime, useRealtimeStore } from "./store/useRealtimeStore";
+import { invalidateResources } from "./store/useResourceInvalidation";
+import { useIdleSession } from "./lib/useIdleSession";
 import type { User } from "./types/api";
 
 const OverviewAnalyticsPage = lazy(() => import("./pages/OverviewAnalyticsPage"));
@@ -30,6 +32,8 @@ const inviteCode = /^\/join\/(SL-[A-F0-9]{16})\/?$/i.exec(window.location.pathna
 
 function Workspace({ user, token }: { user: User; token: string }) {
   const logout = useAuthStore(state => state.logout);
+  const sessionWarning = useIdleSession();
+  const connected = useRef(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const [showEmail, setShowEmail] = useState(false);
   const [showLegal, setShowLegal] = useState(false);
@@ -54,19 +58,21 @@ function Workspace({ user, token }: { user: User; token: string }) {
   const available = groups.data?.filter(group => group.status === "APPROVED") ?? [];
   const active = available.find(group => group.id === groupId) ?? available[0];
   useEffect(() => {
-    const stop = connectRealtime(token, user, event => {
+    return connectRealtime(token, user, event => {
+      if (typeof event === "object" && event !== null && "type" in event && event.type === "connected") {
+        if (connected.current) invalidateResources(["*"]);
+        connected.current = true;
+        return;
+      }
       const update = realtimeUpdate(event);
       if (!update) return;
       if (update.notice) {
         setNotice(update.notice);
         void notify("Shared Living", update.notice);
       }
-      reload();
+      invalidateResources(update.resources);
     });
-    const expiry = window.setTimeout(logout, 30 * 60_000);
-    const poll = window.setInterval(reload, 60_000);
-    return () => { stop(); window.clearTimeout(expiry); window.clearInterval(poll); };
-  }, [token, user, logout, reload]);
+  }, [token, user]);
   useEffect(() => {
     if (!menuOpen) return;
     const escape = (event: KeyboardEvent) => { if (event.key === "Escape") setMenuOpen(false); };
@@ -114,6 +120,7 @@ function Workspace({ user, token }: { user: User; token: string }) {
         <button className="secondary guide-trigger" onClick={() => setGuideOpen(true)}>? Hướng dẫn</button>
         <button className="secondary" onClick={() => setShowEmail(true)}>Email tài khoản</button>
       </header>
+      {sessionWarning && <p className="app-notice" role="alert">Phiên đăng nhập sẽ hết hạn trong vòng 2 phút. Hãy tiếp tục thao tác để giữ phiên.</p>}
       {showEmail && <EmailSettings close={() => setShowEmail(false)} />}
       {showLegal && <LegalModal close={() => setShowLegal(false)} />}
       {welcome && (page === "overview" || page === "groups") && <section className="living-card living-stack guide-welcome">

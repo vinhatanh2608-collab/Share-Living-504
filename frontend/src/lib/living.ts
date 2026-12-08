@@ -1,6 +1,8 @@
 import { useEffect, useState } from "react";
 import { api, explain } from "./api";
+import { eventResources, resourceKey, useResourceInvalidation } from "../store/useResourceInvalidation";
 
+export const MAX_VND = 10 ** 12;
 export const categories = ["FOOD", "TRANSPORT", "HOUSING", "STUDY", "ENTERTAINMENT", "OTHER"] as const;
 export type Category = typeof categories[number];
 export type Group = { id: number; name: string; code: string | null; role: "OWNER" | "MEMBER";
@@ -55,10 +57,20 @@ const eventNotices: ReadonlyMap<string, string> = new Map([
 export function realtimeUpdate(event: unknown) {
   if (typeof event !== "object" || event === null || !("type" in event) || typeof event.type !== "string") return;
   const notice = eventNotices.get(event.type);
-  if (notice || ["group_chat", "connected", "resync"].includes(event.type)) return { notice };
+  const message = "message" in event ? event.message : undefined;
+  const expense = event.type === "group_expense_updated" ||
+    (event.type === "group_chat" && "draft_id" in event && "status" in event && event.status === "confirmed");
+  const proof = event.type === "group_chat" && typeof message === "object" && message !== null &&
+    "kind" in message && message.kind === "PAYMENT_PROOF";
+  const resources = eventResources(event.type, "group_id" in event ? event.group_id : undefined,
+    expense ? ("funded_by_pool" in event && event.funded_by_pool === true ? "funded" : "expense") : proof ? "proof" : undefined);
+  if (notice || resources.length) return { notice, resources };
 }
 
 export function useResource<T>(path: string | null, revision = 0, merge?: (previous: T | undefined, incoming: T) => T) {
+  const key = resourceKey(path);
+  const epoch = useResourceInvalidation(state => state.epoch);
+  const version = useResourceInvalidation(state => key ? state.versions[key] ?? 0 : 0);
   const [data, setData] = useState<T>();
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(Boolean(path));
@@ -75,7 +87,7 @@ export function useResource<T>(path: string | null, revision = 0, merge?: (previ
       if (!controller.signal.aborted) setLoading(false);
     });
     return () => controller.abort();
-  }, [path, revision, merge]);
+  }, [path, revision, merge, epoch, version]);
   return { data, error, loading, setData };
 }
 

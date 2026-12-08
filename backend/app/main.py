@@ -1,8 +1,11 @@
 import asyncio
 import httpx
-from scripts.backup_db import backup_forever
 from .core.circuit_breaker import CircuitBreaker
-from .services.storage_service import client as storage_client
+from .services.storage_service import client as storage_client, storage_call
+from functools import lru_cache
+from pathlib import Path
+from alembic.config import Config
+from alembic.script import ScriptDirectory
 from contextlib import asynccontextmanager, suppress
 from secrets import token_hex
 from fastapi import FastAPI
@@ -25,10 +28,17 @@ from .services.cache_service import CacheService
 from .services.ai_quota import initialize as initialize_quota
 from .services.finance_service import deliver_forever
 from .services.monthly_reminders import monthly_forever
+from .services.personal_idempotency import cleanup_forever
 from .services.reminder_service import run_forever as reminder_forever
 from .services.ws_manager import Manager
 
 logger = logging.getLogger(__name__)
+
+
+@lru_cache(maxsize=1)
+def migration_heads():
+    config = Config(Path(__file__).resolve().parents[1] / "alembic.ini")
+    return set(ScriptDirectory.from_config(config).get_heads())
 
 
 def scrub_monitoring(event):
@@ -55,12 +65,12 @@ async def lifespan(app):
     resources = Resources()
     task = None
     monthly_task = None
-    backup_task = None
     reminder_task = None
+    cleanup_task = None
     cache = CacheService(cfg.redis_url, cfg.redis_namespace)
     app.state.cache = cache
     try:
-        await retry_startup(resources.initialize_schema, "MySQL")
+        await retry_startup(resources.ping_sql, "MySQL")
         if cache.client is not None:
             await cache.call("ping")
         await retry_startup(lambda: resources.mongo.command("ping"), "MongoDB")
@@ -89,7 +99,7 @@ async def lifespan(app):
                                    if app.state.legacy_room else routes_group_chat.project_forever(resources, app.state.ws))
         if not app.state.legacy_room:
             monthly_task = asyncio.create_task(monthly_forever(resources, app.state.ws))
-        backup_task = asyncio.create_task(backup_forever())
+            cleanup_task = asyncio.create_task(cleanup_forever(resources))
         async with httpx.AsyncClient(timeout=httpx.Timeout(10, connect=3, write=5, pool=3),
                                      limits=httpx.Limits(max_connections=10), trust_env=False) as http:
             app.state.http = http
@@ -106,10 +116,10 @@ async def lifespan(app):
                     with suppress(asyncio.CancelledError):
                         await reminder_task
     finally:
-        if backup_task:
-            backup_task.cancel()
+        if cleanup_task:
+            cleanup_task.cancel()
             with suppress(asyncio.CancelledError):
-                await backup_task
+                await cleanup_task
         if monthly_task:
             monthly_task.cancel()
             with suppress(asyncio.CancelledError):
@@ -164,7 +174,7 @@ def create_app(legacy_room=None, config=None):
 
     app.add_middleware(CORSMiddleware, allow_origins=cfg.cors_origins,
                        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
-                       allow_headers=["Authorization", "Content-Type"], expose_headers=["Retry-After", "X-AI-Remaining-Quota", "X-AI-Daily-Limit"])
+                       allow_headers=["Authorization", "Content-Type", "Idempotency-Key"], expose_headers=["Retry-After", "X-AI-Remaining-Quota", "X-AI-Daily-Limit"])
     app.add_middleware(RequestSecurity, config=cfg)
     app.add_middleware(FloodGuard, capacity=cfg.max_inflight_requests, header_limit=cfg.max_header_bytes,
                        cors_origins=cfg.cors_origins)
@@ -200,55 +210,47 @@ def create_app(legacy_room=None, config=None):
         return {"status": "ok"}
 
     @app.get("/health/ready", include_in_schema=False)
-    async def ready():
-        resources = app.state.resources
-        pool = resources.engine.sync_engine.pool
-        metrics = {"mysql_pool": {"checked_out": pool.checkedout(), "capacity": cfg.mysql_pool_size + cfg.mysql_max_overflow},
-                   "mongo_pool": resources.mongo_pool.snapshot()}
-        try:
-            async with asyncio.timeout(5):
-                async with resources.engine.connect() as sql:
-                    await sql.execute(text("SELECT 1"))
-                await resources.mongo.command("ping")
-        except (TimeoutError, SQLAlchemyError, PyMongoError):
-            return JSONResponse({"status": "unavailable", **metrics}, status_code=503)
-        return {"status": "ok", **metrics}
-
     @app.get("/health", include_in_schema=False)
     @app.get("/api/v1/health", include_in_schema=False)
-    async def deep_health():
-        from time import perf_counter
-
-        resources = getattr(app.state, "resources", None)
-        cache = getattr(app.state, "cache", None)
-
+    async def ready():
         async def check(operation):
             if operation is None:
-                return {"status": "disabled", "latency_ms": None}
-            start = perf_counter()
+                return {"status": "disabled"}
             try:
                 async with asyncio.timeout(2):
-                    outcome = await operation()
-                status = "ok" if outcome is not None else "down"
+                    ok = await operation()
+                return {"status": "ok" if ok else "down"}
+            except TimeoutError:
+                return {"status": "timeout"}
             except Exception:
-                status = "down"
-            return {"status": status, "latency_ms": round((perf_counter() - start) * 1000, 1)}
+                return {"status": "down"}
 
         async def mysql():
-            async with resources.sql() as sql:
-                return await sql.scalar(text("SELECT 1"))
+            async with app.state.resources.sql() as sql:
+                return await sql.scalar(text("SELECT 1")) == 1
 
-        async def mongo():
-            return await resources.mongo.command("ping")
+        async def alembic():
+            async with app.state.resources.sql() as sql:
+                revisions = await sql.scalars(text("SELECT version_num FROM alembic_version"))
+                return set(revisions) == migration_heads()
 
         async def redis():
-            return await cache.call("ping") if cache else None
+            return await app.state.cache.call("ping") is True
 
-        values = await asyncio.gather(check(mysql), check(mongo), check(redis if cfg.redis_url else None))
-        services = dict(zip(("mysql", "mongo", "redis"), values))
-        critical = any(services[key]["status"] != "ok" for key in ("mysql", "mongo"))
-        return JSONResponse({"status": "degraded" if any(row["status"] == "down" for row in values) else "ok",
-                             "services": services}, status_code=503 if critical else 200)
+        async def mongo():
+            response = await app.state.resources.mongo.command("ping")
+            return response.get("ok") == 1
+
+        async def s3():
+            await storage_call(lambda: storage_client(False).head_bucket(Bucket=cfg.s3_bucket))
+            return True
+
+        probes = {"mysql": mysql, "alembic": alembic, "redis": redis,
+                  "s3": s3, "mongo": mongo if cfg.mongo_url.strip() else None}
+        services = dict(zip(probes, await asyncio.gather(*(check(probe) for probe in probes.values()))))
+        healthy = all(result["status"] in {"ok", "disabled"} for result in services.values())
+        return JSONResponse({"status": "ok" if healthy else "unavailable", "services": services},
+                            status_code=200 if healthy else 503)
 
     return app
 

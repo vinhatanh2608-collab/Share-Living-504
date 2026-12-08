@@ -20,14 +20,11 @@ async def websocket(socket: WebSocket):
         return
     protocols = socket.scope.get("subprotocols", [])
     selected = "bearer" if len(protocols) == 2 and protocols[0] == "bearer" else None
-    header = socket.headers.get("authorization", "")
-    token = (protocols[1] if selected else
-             header[7:] if header.lower().startswith("bearer ") else socket.query_params.get("token", ""))
     resources = socket.app.state.resources
     group_id = None
     reason = "unauthorized"
     try:
-        auth = await authenticate(resources, token)
+        auth = await authenticate(resources, protocols[1]) if selected else None
         requested_group = socket.query_params.get("group_id")
         if auth and requested_group is not None:
             reason = "group_membership_required"
@@ -44,7 +41,7 @@ async def websocket(socket: WebSocket):
                 else:
                     auth = None
     except (SQLAlchemyError, PyMongoError):
-        logger.exception("WebSocket authentication unavailable")
+        logger.warning("WebSocket authentication unavailable")
         await socket.close(code=1013)
         return
     if not auth:

@@ -1,9 +1,10 @@
 import asyncio
 from datetime import date, datetime, timedelta, timezone
 from secrets import token_hex
+from uuid import UUID
 
 from pydantic import BaseModel
-from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi import APIRouter, Header, HTTPException, Query, Request
 from sqlalchemy import func, select
 from ..models.archive import PersonalHistory, personal_archive
 from sqlalchemy.exc import IntegrityError
@@ -13,6 +14,7 @@ from ..core.security import passwords
 from ..models.living import Budget, GroupMember, LivingGroup, PersonalTransaction
 from ..models.mysql_models import User
 from ..services.cache_service import cached
+from ..services.personal_idempotency import reserve
 from ..schemas.living import BankInfo, BudgetIn, GroupIn, JoinIn, MemberDecision, Register, TransactionIn
 
 router = APIRouter(tags=["living"])
@@ -178,11 +180,17 @@ async def transactions(request: Request, actor: Actor, before: int | None = None
 
 
 @router.post("/personal-expenses", status_code=201)
-async def add_transaction(data: TransactionIn, request: Request, actor: Actor):
+async def add_transaction(data: TransactionIn, request: Request, actor: Actor,
+                          idempotency_key: UUID | None = Header(default=None)):
     async with request.app.state.resources.sql.begin() as sql:
+        record = await reserve(sql, actor.id, idempotency_key, data) if idempotency_key is not None else None
+        if record is not None and record.result_id is not None:
+            return {"id": record.result_id, **data.model_dump()}
         entry = PersonalTransaction(user_id=actor.id, **data.model_dump())
         sql.add(entry)
         await sql.flush()
+        if record is not None:
+            record.result_id = entry.id
         return transaction_view(entry)
 
 

@@ -20,7 +20,6 @@ async def seed_living():
     resources = Resources()
     credentials = []
     try:
-        await resources.initialize_schema()
         async with resources.sql.begin() as sql:
             prior = await sql.scalar(select(LivingGroup).where(LivingGroup.code == "GRP-DEMO01"))
             if prior:
@@ -76,7 +75,6 @@ async def main(demo):
         raise SystemExit("Set OWNER_PASSWORD to 12–72 UTF-8 bytes")
     resources = Resources()
     try:
-        await resources.initialize_schema()
         new_credentials = []
         async with resources.sql.begin() as sql:
             users = []

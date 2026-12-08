@@ -1,0 +1,52 @@
+services:
+  backup:
+    build:
+      context: .
+      dockerfile: Dockerfile.backup
+    env_file: .env.container
+    environment:
+      BACKUP_DIRECTORY: /archives
+    volumes:
+      - backup-archives:/archives
+    init: true
+    restart: unless-stopped
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      mongo:
+        condition: service_healthy
+  migrate:
+    build: .
+    image: shared-living-backend:local
+    env_file: .env.container
+    command: ["python", "-m", "alembic", "upgrade", "head"]
+    depends_on:
+      mysql:
+        condition: service_healthy
+  app:
+    image: shared-living-backend:local
+    pull_policy: never
+    env_file: .env.container
+    environment:
+      BACKUP_DIRECTORY: /app/backups
+    volumes:
+      - backup-archives:/app/backups:ro
+    ports: ["127.0.0.1:8000:8000"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/live', timeout=2).close()"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 30s
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      mongo:
+        condition: service_healthy
+      localstack:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+volumes:
+  backup-archives:

@@ -21,6 +21,35 @@ local ttl = redis.call('TTL', KEYS[1])
 return {hits, math.max(1, ttl), ttl}
 """
 
+# Redis supplies a common clock across workers. Keep only enough timestamps to
+# compute the capped delay, and let quiet username keys expire automatically.
+LOGIN_FAILURES = """
+if ARGV[1] == 'reset' then
+    redis.call('DEL', KEYS[1])
+    return 0
+end
+local clock = redis.call('TIME')
+local now = tonumber(clock[1]) * 1000 + math.floor(tonumber(clock[2]) / 1000)
+local window = tonumber(ARGV[2])
+redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now - window)
+if ARGV[1] == 'record' then
+    redis.call('ZADD', KEYS[1], now, ARGV[4])
+    local excess = redis.call('ZCARD', KEYS[1]) - tonumber(ARGV[3])
+    if excess > 0 then redis.call('ZREMRANGEBYRANK', KEYS[1], 0, excess - 1) end
+    redis.call('PEXPIRE', KEYS[1], window)
+end
+return redis.call('ZCARD', KEYS[1])
+"""
+
+
+async def login_failures(cache, namespace, username, action, budget):
+    if cache is None:
+        return 0
+    digest = sha256(username.strip().casefold().encode()).hexdigest()
+    count = await cache.call("eval", LOGIN_FAILURES, 1, f"{namespace}:login-failures:{digest}",
+                             action, 60_000, budget + 3, uuid4().hex if action == "record" else "")
+    return count or 0
+
 
 class CacheService:
     def __init__(self, url, namespace="shared-living:v1"):

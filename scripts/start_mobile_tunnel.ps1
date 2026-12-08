@@ -2,7 +2,7 @@
 try {
     $site = Invoke-WebRequest http://127.0.0.1:1420 -UseBasicParsing -TimeoutSec 3
     if ($site.StatusCode -ne 200) { throw "Frontend chưa sẵn sàng." }
-    $health = Invoke-WebRequest http://127.0.0.1:1420/health -UseBasicParsing -TimeoutSec 4
+    $health = Invoke-WebRequest http://127.0.0.1:1420/health/live -UseBasicParsing -TimeoutSec 4
     if ($health.Headers["Content-Type"] -notmatch "application/json") { throw "Proxy /health chưa hoạt động." }
 } catch {
     throw "Hãy khởi động frontend trên cổng 1420 và backend trên cổng 8000. $($_.Exception.Message)"

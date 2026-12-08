@@ -1,5 +1,6 @@
 from datetime import timedelta
 from hashlib import sha256
+from anyio import CancelScope
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from sqlalchemy import case, delete, func, select
@@ -13,11 +14,11 @@ from ..schemas.living import GROUP_PROOF_MAX_BYTES, DebtSelection, GroupExpenseI
 from ..services.cache_service import cached
 from ..services.expense_participation import resolve_participants
 from ..services.debt_simplifier import simplify_group
-from ..services.storage_service import PROOF_IMAGE_TYPES, download, finalize, upload_ticket
+from ..services.storage_service import PROOF_IMAGE_TYPES, discard_finalized, download, finalize, upload_ticket
 from ..services.vietqr_service import image_url
 
 from ..models.living import GroupExpenseTemplate, GroupFundTransaction
-from ..schemas.living import ExpenseTemplateIn, FundAdjustment, FundDeposit
+from ..schemas.living import MAX_VND, ExpenseTemplateIn, FundAdjustment, FundDeposit
 
 router = APIRouter(prefix="/groups/{group_id}", tags=["group-finance"])
 
@@ -46,11 +47,20 @@ async def lock_group(sql, group_id, actor_id):
     await approved_member(sql, group_id, actor_id, lock=True)
 
 
+async def expense_recipients(sql, group_id, actor_id):
+    return set(await sql.scalars(select(GroupMember.user_id).where(
+        GroupMember.group_id == group_id, GroupMember.status == "APPROVED", GroupMember.user_id != actor_id)))
+
+
 @router.post("/expenses", status_code=201)
 async def log_expense(group_id: int, data: GroupExpenseIn, request: Request, actor: Actor):
     async with request.app.state.resources.sql.begin() as sql:
         await lock_group(sql, group_id, actor.id)
-        return await save_expense(sql, group_id, actor.id, data)
+        result = await save_expense(sql, group_id, actor.id, data)
+        recipients = await expense_recipients(sql, group_id, actor.id)
+    request.app.state.ws.publish({"type": "group_expense_updated", "group_id": group_id,
+                                  "funded_by_pool": data.funded_by_pool}, recipients)
+    return result
 
 
 async def save_expense(sql, group_id, actor_id, data):
@@ -125,7 +135,9 @@ async def update_expense(group_id: int, expense_id: int, data: GroupExpenseUpdat
         await sql.execute(delete(ExpenseParticipant).where(ExpenseParticipant.expense_id == expense.id))
         expense.title, expense.category, expense.amount = data.title, data.category, data.amount
         store_participants(sql, expense, rows)
-        return {"id": expense.id}
+        recipients = await expense_recipients(sql, group_id, actor.id)
+    request.app.state.ws.publish({"type": "group_expense_updated", "group_id": group_id}, recipients)
+    return {"id": expense.id}
 
 
 @router.get("/expenses")
@@ -252,13 +264,15 @@ async def payment_selection(sql, group_id, actor_id, data, lock=False):
     else:
         rows, creditor_id = await payable(sql, group_id, actor_id, data.debt_ids, lock=lock)
         total = sum(debt.amount for debt, _ in rows)
+        if total > MAX_VND:
+            raise HTTPException(422, "Payment total cannot exceed 1,000,000,000,000 VND. Select fewer debts.")
     # Once a cross-debt transfer exists, raw invoice rows can overstate what remains payable.
     if data.transfer or await sql.scalar(select(GroupProof.id).where(GroupProof.group_id == group_id,
             GroupProof.transfer_amount.is_not(None), GroupProof.status.in_(("PENDING", "PAID"))).limit(1)):
         ledger = await simplify_group(sql, group_id)
         available = next((edge["amount"] for edge in ledger["transfers"]
             if edge["debtor_id"] == actor_id and edge["creditor_id"] == creditor_id), 0)
-        if total > available or (data.transfer and total != available):
+        if total > available or (data.transfer and total != min(available, MAX_VND)):
             raise HTTPException(409, "Balances changed. Refresh the simplified transfers.")
     return rows, creditor_id, total
 
@@ -286,7 +300,7 @@ async def remind(group_id: int, data: DebtSelection | ReminderTransfer, request:
         owed = {edge["debtor_id"]: edge["amount"] for edge in ledger["transfers"] if edge["creditor_id"] == actor.id}
         rows = []
         if isinstance(data, ReminderTransfer):
-            if owed.get(data.debtor_id) != data.amount:
+            if min(owed.get(data.debtor_id, 0), MAX_VND) != data.amount:
                 raise HTTPException(409, "Balances changed. Refresh the simplified transfers.")
             candidates = {data.debtor_id}
         else:
@@ -325,32 +339,56 @@ async def receipt_ticket(group_id: int, data: ReceiptUpload, request: Request, a
     return await upload_ticket(actor.id, f"group-receipts/{group_id}", data)
 
 
+async def receipt_replay(sql, group_id, actor_id, data, *, lock=False):
+    query = select(GroupProof).where(GroupProof.upload_id == str(data.upload_id),
+        GroupProof.group_id == group_id, GroupProof.debtor_id == actor_id)
+    existing = await sql.scalar(query.with_for_update() if lock else query)
+    if existing is None:
+        return None
+    if (sorted(data.debt_ids or []) != existing.debt_ids or (data.note or None) != existing.note
+            or (data.transfer and (existing.creditor_id, existing.transfer_amount)
+                != (data.transfer.creditor_id, data.transfer.amount))):
+        raise HTTPException(409, "Upload already submitted with different details")
+    return {"id": existing.id, "status": existing.status}
+
+
 @router.post("/proofs", status_code=201)
 async def submit_receipt(group_id: int, data: ReceiptSubmit, request: Request, actor: Actor):
-    async with request.app.state.resources.sql.begin() as sql:
-        await lock_group(sql, group_id, actor.id)
-        existing = await sql.scalar(select(GroupProof).where(GroupProof.upload_id == str(data.upload_id),
-            GroupProof.group_id == group_id, GroupProof.debtor_id == actor.id).with_for_update())
-        if existing:
-            if (sorted(data.debt_ids or []) != existing.debt_ids or (data.note or None) != existing.note
-                    or (data.transfer and (existing.creditor_id, existing.transfer_amount)
-                        != (data.transfer.creditor_id, data.transfer.amount))):
-                raise HTTPException(409, "Upload already submitted with different details")
-            return {"id": existing.id, "status": existing.status}
-        rows, creditor_id, total = await payment_selection(sql, group_id, actor.id, data, lock=True)
-        await approved_member(sql, group_id, creditor_id, lock=True)
-        key = await finalize(actor.id, f"group-receipts/{group_id}", data.upload_id,
-                             PROOF_IMAGE_TYPES, GROUP_PROOF_MAX_BYTES)
-        proof = GroupProof(group_id=group_id, debtor_id=actor.id, creditor_id=creditor_id,
-                           transfer_amount=total if data.transfer else None, note=data.note or None,
-                           upload_id=str(data.upload_id), object_key=key, debt_ids=sorted(data.debt_ids or []))
-        sql.add(proof)
-        await sql.flush()
-        for debt, _ in rows:
-            debt.status = "PENDING"
-            debt.proof_id = proof.id
-        sql.add(GroupEvent(proof_id=proof.id))
-        return {"id": proof.id, "status": proof.status}
+    resources = request.app.state.resources
+    async with resources.sql() as sql:
+        await approved_member(sql, group_id, actor.id)
+        if replay := await receipt_replay(sql, group_id, actor.id, data):
+            return replay
+        _, creditor_id, _ = await payment_selection(sql, group_id, actor.id, data)
+        await approved_member(sql, group_id, creditor_id)
+
+    key = await finalize(actor.id, f"group-receipts/{group_id}", data.upload_id,
+                         PROOF_IMAGE_TYPES, GROUP_PROOF_MAX_BYTES)
+    committing = False
+    try:
+        async with resources.sql.begin() as sql:
+            await lock_group(sql, group_id, actor.id)
+            if replay := await receipt_replay(sql, group_id, actor.id, data, lock=True):
+                return replay
+            rows, creditor_id, total = await payment_selection(sql, group_id, actor.id, data, lock=True)
+            await approved_member(sql, group_id, creditor_id, lock=True)
+            proof = GroupProof(group_id=group_id, debtor_id=actor.id, creditor_id=creditor_id,
+                               transfer_amount=total if data.transfer else None, note=data.note or None,
+                               upload_id=str(data.upload_id), object_key=key, debt_ids=sorted(data.debt_ids or []))
+            sql.add(proof)
+            await sql.flush()
+            for debt, _ in rows:
+                debt.status = "PENDING"
+                debt.proof_id = proof.id
+            sql.add(GroupEvent(proof_id=proof.id))
+            await sql.flush()
+            # A lost commit acknowledgment may still leave a durable reference.
+            committing = True
+            return {"id": proof.id, "status": proof.status}
+    finally:
+        if not committing:
+            with CancelScope(shield=True):
+                await discard_finalized(key)
 
 
 async def authorized_proof(sql, group_id, proof_id, actor_id, *, review=False):
@@ -406,6 +444,14 @@ async def fund_balance(sql, group_id, cutoff=None):
     return int(await sql.scalar(query) or 0)
 
 
+async def validate_fund_balance(sql, group_id, amount):
+    balance = await fund_balance(sql, group_id) + amount
+    if balance < 0:
+        raise HTTPException(409, "Group fund balance cannot be negative.")
+    if balance > MAX_VND:
+        raise HTTPException(409, "Group fund balance cannot exceed 1,000,000,000,000 VND.")
+
+
 @router.get("/fund")
 async def get_fund(group_id: int, request: Request, actor: Actor):
     async with request.app.state.resources.sql() as sql:
@@ -419,6 +465,7 @@ async def get_fund(group_id: int, request: Request, actor: Actor):
 async def deposit(group_id: int, data: FundDeposit, request: Request, actor: Actor):
     async with request.app.state.resources.sql.begin() as sql:
         await lock_group(sql, group_id, actor.id)
+        await validate_fund_balance(sql, group_id, data.amount)
         row = GroupFundTransaction(group_id=group_id, user_id=actor.id,
             tx_type="deposit", amount=data.amount, note=data.note)
         sql.add(row)
@@ -476,8 +523,7 @@ async def adjust_fund(group_id: int, data: FundAdjustment, request: Request, act
         group = await sql.get(LivingGroup, group_id)
         if group.owner_id != actor.id:
             raise HTTPException(403, "Chỉ chủ nhóm được điều chỉnh quỹ.")
-        if await fund_balance(sql, group_id) + data.amount < 0:
-            raise HTTPException(409, "Điều chỉnh này sẽ làm số dư quỹ bị âm.")
+        await validate_fund_balance(sql, group_id, data.amount)
         row = GroupFundTransaction(group_id=group_id, user_id=actor.id,
             tx_type="adjustment", amount=data.amount, note=data.note)
         sql.add(row)

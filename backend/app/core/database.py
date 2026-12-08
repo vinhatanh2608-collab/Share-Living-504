@@ -7,51 +7,13 @@ from threading import Lock
 
 from pymongo.errors import ConnectionFailure, NetworkTimeout
 from pymongo.monitoring import ConnectionPoolListener
-from sqlalchemy import inspect, text
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from motor.motor_asyncio import AsyncIOMotorClient
 from .config import settings
-from ..models import archive  # Register archive tables before create_all.
-from ..models.mysql_models import Base
-from ..models.living import PERFORMANCE_INDEXES
 
 
 logger = logging.getLogger(__name__)
-
-def initialize_mysql_schema(connection):
-    Base.metadata.create_all(connection)
-    inspector = inspect(connection)
-    if "note" not in {column["name"] for column in inspector.get_columns("group_payment_proofs")}:
-        connection.execute(text("ALTER TABLE group_payment_proofs ADD COLUMN note VARCHAR(300) NULL"))
-    group_columns = {column["name"] for column in inspector.get_columns("living_groups")}
-    for name, definition in (
-        ("auto_monthly_reminder", "BOOLEAN NOT NULL DEFAULT 1"),
-        ("reminder_hour", "INTEGER NOT NULL DEFAULT 20"),
-        ("last_reminded_period", "VARCHAR(7) NULL"),
-    ):
-        if name not in group_columns:
-            connection.execute(text(f"ALTER TABLE living_groups ADD COLUMN {name} {definition}"))
-    if "transfer_amount" not in {column["name"] for column in inspector.get_columns("group_payment_proofs")}:
-        connection.execute(text("ALTER TABLE group_payment_proofs ADD COLUMN transfer_amount BIGINT NULL"))
-    for table, definitions in {
-        "users": (("email", "VARCHAR(255) NULL"), ("email_verified", "BOOLEAN NOT NULL DEFAULT 0"),
-                  ("telegram_chat_id", "VARCHAR(32) NULL"), ("session_version", "INTEGER NOT NULL DEFAULT 0")),
-        "living_groups": (("invite_code", "VARCHAR(20) NULL"), ("invite_auto_approve", "BOOLEAN NOT NULL DEFAULT 0")),
-    }.items():
-        columns = {column["name"] for column in inspector.get_columns(table)}
-        for name, definition in definitions:
-            if name not in columns:
-                connection.execute(text(f"ALTER TABLE {table} ADD COLUMN {name} {definition}"))
-    for table, column in (("users", "email"), ("living_groups", "invite_code")):
-        unique = inspector.get_unique_constraints(table) + inspector.get_indexes(table)
-        if not any(item.get("column_names") == [column] and item.get("unique", True) for item in unique):
-            connection.execute(text(f"CREATE UNIQUE INDEX uq_{table}_{column} ON {table} ({column})"))
-    # create_all skips indexes on tables that already exist.
-    for index in PERFORMANCE_INDEXES:
-        existing = inspector.get_indexes(index.table.name)
-        if not any(item["name"] == index.name for item in existing):
-            index.create(connection)
-
 
 class MongoPoolMetrics(ConnectionPoolListener):
     def __init__(self, capacity):
@@ -135,21 +97,9 @@ class Resources:
         async with self.sql() as sql:
             return await query(sql)
 
-    async def initialize_schema(self):
-        async with self.engine.begin() as connection:
-            # MySQL DDL commits implicitly. A connection-level lock also covers
-            # concurrent API startup and one-off seed processes.
-            acquired = await connection.scalar(text("SELECT GET_LOCK('dorm.schema', 30)"))
-            if acquired != 1:
-                raise RuntimeError("Could not acquire the SQL schema initialization lock")
-            try:
-                await connection.run_sync(initialize_mysql_schema)
-            finally:
-                try:
-                    await connection.execute(text("SELECT RELEASE_LOCK('dorm.schema')"))
-                except BaseException:
-                    await connection.invalidate()
-                    raise
+    async def ping_sql(self):
+        async with self.engine.connect() as connection:
+            await connection.execute(text("SELECT 1"))
 
     async def close(self):
         self.mongo_client.close()

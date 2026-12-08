@@ -109,13 +109,18 @@ $env:VITE_WS_URL = "ws://127.0.0.1:8000/ws"
 $env:VITE_STORAGE_URL = "http://127.0.0.1:9000"
 if (!(Test-Path "$Root\.venv\Scripts\python.exe")) { throw "Missing backend virtual environment. Follow the README backend setup." }
 Write-Host "[3/4] Starting Backend..."
+Push-Location $BackendDir
+try {
+    & ..\.venv\Scripts\python.exe -m alembic upgrade head
+    if ($LASTEXITCODE) { throw "Database migration failed. See the migration instructions in the README." }
+} finally { Pop-Location }
 # Use --workers 1 until rate limits, WebSocket state and circuit breakers use a shared store such as Redis.
 Start-Process powershell.exe -WorkingDirectory $BackendDir -ArgumentList '-NoProfile -NoExit -Command & ..\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --workers 1 --ws-max-size 4096 --no-proxy-headers --timeout-keep-alive 5 --limit-concurrency 200 --limit-max-requests 5000 --backlog 512 --no-access-log'
 $browserMode = $WebOnly -or !(Get-Command cargo -ErrorAction SilentlyContinue)
 $command = if ($browserMode) { "npm.cmd run dev -- --strictPort" } else { "npm.cmd run tauri dev" }
 Write-Host "[4/4] Starting Frontend ($command)..."
 Start-Process powershell.exe -WorkingDirectory $FrontendDir -ArgumentList "-NoProfile -NoExit -Command $command"
-Wait-Http "http://127.0.0.1:8000/docs" 15 Backend
+Wait-Http "http://127.0.0.1:8000/health/live" 15 Backend
 if ($browserMode) {
     Wait-Http "http://127.0.0.1:1420" 20 Frontend
     Start-Process "http://127.0.0.1:1420"

@@ -4,7 +4,7 @@ import Modal from "../components/Modal";
 import { api, explain, getObject, upload } from "../lib/api";
 import { receiptMime } from "../lib/imageCompress";
 import { vietQrUrl } from "../lib/safeUrl";
-import { type Bank, type Debt, type Group, type Member, useAction, useResource, vnd } from "../lib/living";
+import { MAX_VND, type Bank, type Debt, type Group, type Member, useAction, useResource, vnd } from "../lib/living";
 import type { Ticket } from "../types/api";
 // VietQR public BIN directory: https://api.vietqr.io/v2/banks
 import bankNames from "../lib/bankNames.json";
@@ -198,12 +198,18 @@ export default function SmartDebtsAndQrPage({ group, userId, revision, reload, m
   const names = new Map(people.map(member => [member.id, member.name]));
   const nameOf = (id: number) => names.get(id) ?? `Thành viên #${id}`;
   function pay(items: Debt[], initialTab: PaymentSelection["initialTab"]) {
+    const amount = items.reduce((sum, item) => sum + item.amount, 0);
+    if (amount > MAX_VND) {
+      setNotice(`Mỗi lần thanh toán tối đa ${vnd(MAX_VND)}. Hãy chọn ít khoản nợ hơn.`);
+      return;
+    }
     setPayment({ target: { debt_ids: items.map(item => item.id) }, name: nameOf(items[0].creditor_id),
-      amount: items.reduce((sum, item) => sum + item.amount, 0), initialTab });
+      amount, initialTab });
   }
   function payTransfer(edge: Transfer, initialTab: PaymentSelection["initialTab"]) {
-    setPayment({ target: { transfer: { creditor_id: edge.creditor_id, amount: edge.amount } },
-      name: nameOf(edge.creditor_id), amount: edge.amount, initialTab });
+    const amount = Math.min(edge.amount, MAX_VND);
+    setPayment({ target: { transfer: { creditor_id: edge.creditor_id, amount } },
+      name: nameOf(edge.creditor_id), amount, initialTab });
   }
   const transfers = simplified.data?.transfers ?? [];
   const pendingTransfers = simplified.data?.pending ?? [];
@@ -238,7 +244,7 @@ export default function SmartDebtsAndQrPage({ group, userId, revision, reload, m
               <button className="primary" onClick={() => payTransfer(edge, "qr")}>Thanh toán</button>
               <button className="secondary" onClick={() => payTransfer(edge, "proof")}>Nộp ảnh xác minh</button></> :
               <button className="secondary" disabled={action.busy} onClick={() => void action.run(async () => {
-                const { data } = await api.post<{ notified: number }>(`${path}/debts/remind`, { debtor_id: edge.debtor_id, amount: edge.amount });
+                const { data } = await api.post<{ notified: number }>(`${path}/debts/remind`, { debtor_id: edge.debtor_id, amount: Math.min(edge.amount, MAX_VND) });
                 setNotice(data.notified ? "Đã gửi nhắc nợ." : "Bạn có thể gửi lại lời nhắc sau 24 giờ.");
               })}>Gửi nhắc nợ</button>}</div></article>)}
           {pending.map(edge => <article className="living-card" key={edge.proof_id}>

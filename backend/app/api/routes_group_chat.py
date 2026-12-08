@@ -20,7 +20,7 @@ from ..models.mysql_models import User, now
 from ..schemas.living import ChatIn, GroupExpenseIn, ParticipantIn
 from ..services.advisor import provider_reply
 from ..services.chat_expense import parse_expense
-from ..services.monthly_reminders import project_monthly
+from ..services.monthly_reminders import project_batch
 
 router = APIRouter(prefix="/groups/{group_id}/chat", tags=["group-chat"])
 logger = logging.getLogger(__name__)
@@ -129,7 +129,7 @@ async def project_forever(resources, manager):
     while True:
         try:
             reminded = await project_reminder(resources, manager)
-            monthly = await project_monthly(resources, manager)
+            monthly = await project_batch(resources, manager)
             if not await project_one(resources, manager) and not reminded and not monthly:
                 await asyncio.sleep(1)
         except SQLAlchemyError:

@@ -34,6 +34,7 @@ export function connectRealtime(token: string, user: User, receive?: (event: unk
       const url = new URL(realtimeUrl());
       if (url.username || url.password || !(url.protocol === "wss:" ||
         (url.protocol === "ws:" && ["localhost", "127.0.0.1"].includes(url.hostname)))) throw new Error("Unsafe WS URL");
+      // Credentials travel only in the offered protocols, never in the URL.
       url.searchParams.delete("token");
       useRealtimeStore.setState({ status: "connecting", error: "" });
       socket = connection = new WebSocket(url, ["bearer", token]);
@@ -54,7 +55,10 @@ export function connectRealtime(token: string, user: User, receive?: (event: unk
         watch(45000);
         if (event.type === "group_chat") groupChatListeners.forEach(listener => listener(event));
         if (receive) {
-          if (event.type === "connected") useRealtimeStore.setState({ status: "online" });
+          if (event.type === "connected") {
+            attempts = 0;
+            useRealtimeStore.setState({ status: "online" });
+          }
           if (event.type === "heartbeat") attempts = 0;
           else receive(event);
           return;

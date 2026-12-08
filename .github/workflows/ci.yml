@@ -1,0 +1,65 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: backend/requirements*.txt
+      - run: python -m pip install -r requirements-dev.txt ruff pip-audit
+      - run: python -m ruff check .
+      - run: python -m pytest
+        if: '!cancelled()'
+      - run: python -m pip_audit -r requirements-dev.txt
+        if: '!cancelled()'
+
+  frontend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - run: npm run lint
+      - name: Check formatting of changed frontend files
+        if: '!cancelled()'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          set -euo pipefail
+          if [[ "$BASE" =~ ^0+$ ]]; then
+            BASE=$(git hash-object -t tree /dev/null)
+          fi
+          git diff --relative --name-only --diff-filter=ACMR -z "$BASE" HEAD -- . \
+            | xargs -0 -r npm exec -- prettier --check --ignore-unknown --
+      - run: npm test
+        if: '!cancelled()'
+      - run: npm run build
+        if: '!cancelled()'
+      - run: npm run bundle:check
+      - run: npm audit --audit-level=high
+        if: '!cancelled()'
