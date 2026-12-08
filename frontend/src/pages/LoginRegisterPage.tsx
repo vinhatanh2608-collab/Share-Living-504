@@ -32,7 +32,10 @@ export default function LoginRegisterPage() {
       <form className="form" onSubmit={submit}>
         <h2>{register ? "Đăng ký tài khoản" : "Đăng nhập"}</h2>
         {register && <label>Họ tên<input name="full_name" autoComplete="name" required maxLength={100} /></label>}
-        {register && <label>Email (không bắt buộc)<input name="email" type="email" autoComplete="email" maxLength={255} /></label>}
+        {register && <label>Email (không bắt buộc)
+          <input name="email" type="email" autoComplete="email" maxLength={255} aria-describedby="register-email-help" />
+          <small id="register-email-help">Sau khi đăng nhập, xác minh địa chỉ trong Email tài khoản để nhận mã đặt lại mật khẩu.</small>
+        </label>}
         <label>Tên đăng nhập<input name="username" autoComplete="username" required maxLength={64}
           pattern={register ? "[A-Za-z0-9_.\\-]{3,64}" : undefined} /></label>
         <label>Mật khẩu<input name="password" type="password" autoComplete={register ? "new-password" : "current-password"}

@@ -22,17 +22,21 @@ class RedisFixture:
         self.values = {}
 
     async def call(self, command, *args):
-        if command == "setex":
-            key, ttl, value = args
-            assert ttl == 600
-            self.values[key] = value
-            return True
+        assert command == "eval"
         script, _, key, *values = args
+        if script == email_service.STORE_CODE:
+            attempts, digest = values
+            self.values[key] = digest
+            self.values.pop(attempts, None)
+            return 1
         if script == email_service.VERIFY:
             attempts, digest = values
+            if key not in self.values:
+                return 0
             self.values[attempts] = self.values.get(attempts, 0) + 1
             if self.values[attempts] <= 5 and self.values.get(key) == digest:
                 del self.values[key]
+                del self.values[attempts]
                 return 1
             return 0
         if "'NX'" in script:
@@ -49,13 +53,14 @@ class RedisFixture:
 
 def test_verified_email_and_password_recovery(client, monkeypatch):
     client.app.state.cache = RedisFixture()
+    client.app.state.cache.rate = AsyncMock(return_value=(0, {}))
     client.app.state.config = settings().model_copy(update={"smtp_host": "smtp.invalid"})
     monkeypatch.setattr(email_service.secrets, "randbelow", lambda _: 123456)
     send = AsyncMock(return_value=True)
     monkeypatch.setattr(email_service, "send_email", send)
     _, auth = account(client, "email-owner")
     root = "/api/v1/auth"
-    email = "test@example.invalid"
+    email = "shared-living-test@gmail.com"
     assert client.post(root + "/request-email-otp", headers=auth, json={"email": email}).json() == {"ok": True}
     assert client.post(root + "/verify-email", headers=auth, json={"email": email, "code": "123456"}).json()["verified"]
     unknown = client.post(root + "/forgot-password", json={"username": "no-such-user"})
@@ -63,13 +68,23 @@ def test_verified_email_and_password_recovery(client, monkeypatch):
     assert known.status_code == unknown.status_code == 200
     assert known.json() == unknown.json() == {"ok": True}
     assert send.await_count == 2
+    assert send.await_args.args[1:3] == (email, "Mã đặt lại mật khẩu Shared Living")
     assert "123456" in send.await_args.args[-1]
     assert "123456" not in client.app.state.cache.values.values()
     reset = {"username": "email-owner", "code": "123456", "password": "updated-test-password"}
     hash_password = Mock(wraps=passwords.hash)
     monkeypatch.setattr(passwords, "hash", hash_password)
-    assert client.post(root + "/reset-password", json={**reset, "code": "000000"}).status_code == 400
+    for _ in range(5):
+        assert client.post(root + "/reset-password", json={**reset, "code": "000000"}).status_code == 400
+    assert client.post(root + "/reset-password", json=reset).status_code == 400
+    values = client.app.state.cache.values
+    cooldown = next(key for key in values if ":otp:reset:" in key and key.endswith(":send"))
+    del values[cooldown]
+    monkeypatch.setattr(email_service.secrets, "randbelow", lambda _: 654321)
+    assert client.post(root + "/forgot-password", json={"username": "email-owner"}).json() == {"ok": True}
+    assert client.post(root + "/reset-password", json=reset).status_code == 400
     hash_password.assert_not_called()
+    reset["code"] = "654321"
     assert client.post(root + "/reset-password", json=reset).status_code == 200
     assert client.post(root + "/reset-password", json=reset).status_code == 400
     hash_password.assert_called_once()

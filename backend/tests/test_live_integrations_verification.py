@@ -1,13 +1,33 @@
 ﻿from datetime import datetime
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, MagicMock, Mock
+
+from pydantic import SecretStr
 
 from sqlalchemy import update
 
 from app.models.mysql_models import User
-from app.services import integration_checks
+from app.core.config import settings
+from app.services import email_service, integration_checks
 from scripts import verify_integrations as cli
 from test_living import account, client  # noqa: F401
+
+
+def test_gmail_uses_tls_and_accepts_app_password_copied_in_groups(monkeypatch):
+    smtp = MagicMock()
+    smtp.__enter__.return_value = smtp
+    open_connection = Mock(return_value=smtp)
+    monkeypatch.setattr(email_service.smtplib, "SMTP", open_connection)
+    cfg = settings().model_copy(update={
+        "smtp_host": "smtp.gmail.com", "smtp_port": 587, "smtp_use_tls": True,
+        "smtp_user": "sender@example.invalid", "smtp_from": "sender@example.invalid",
+        "smtp_password": SecretStr("aaaa bbbb cccc dddd"),
+    })
+    email_service.send(cfg, "recipient@gmail.com", "Mã đặt lại mật khẩu", "Mã thử nghiệm")
+    open_connection.assert_called_once_with("smtp.gmail.com", 587, timeout=5)
+    smtp.starttls.assert_called_once()
+    smtp.login.assert_called_once_with("sender@example.invalid", "aaaabbbbccccdddd")
+    assert smtp.send_message.call_args.args[0]["To"] == "recipient@gmail.com"
 
 
 def test_self_service(client, monkeypatch):

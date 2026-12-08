@@ -10,13 +10,18 @@ from email.message import EmailMessage
 from fastapi import HTTPException
 
 logger = logging.getLogger(__name__)
+STORE_CODE = """
+redis.call('SETEX', KEYS[1], 600, ARGV[1])
+redis.call('DEL', KEYS[2])
+return 1
+"""
 VERIFY = """
+local stored = redis.call('GET', KEYS[1])
+if not stored then return 0 end
 local attempts = redis.call('INCR', KEYS[2])
 if attempts == 1 then redis.call('EXPIRE', KEYS[2], 600) end
 if attempts > 5 then return 0 end
-local stored = redis.call('GET', KEYS[1])
-if not stored then return 0 end
-if stored == ARGV[1] then redis.call('DEL', KEYS[1]); return 1 end
+if stored == ARGV[1] then redis.call('DEL', KEYS[1], KEYS[2]); return 1 end
 return 0
 """
 
@@ -48,7 +53,10 @@ def send(cfg, address, subject, body):
         if cfg.smtp_use_tls and not implicit_tls:
             smtp.starttls(context=context)
         if cfg.smtp_user:
-            smtp.login(cfg.smtp_user, cfg.smtp_password.get_secret_value() if cfg.smtp_password else "")
+            password = cfg.smtp_password.get_secret_value() if cfg.smtp_password else ""
+            if cfg.smtp_host.rstrip(".").lower() == "smtp.gmail.com":
+                password = "".join(password.split())
+            smtp.login(cfg.smtp_user, password)
         smtp.send_message(message)
 
 
@@ -61,6 +69,9 @@ async def send_email(cfg, address, subject, body):
     try:
         await asyncio.to_thread(send, cfg, address, subject, body)
         return True
+    except smtplib.SMTPAuthenticationError:
+        logger.warning("SMTP authentication rejected. Check the sender credentials.")
+        return False
     except (OSError, ValueError, smtplib.SMTPException):
         logger.warning("SMTP delivery failed")
         return False
@@ -78,11 +89,12 @@ async def issue_otp(request, purpose, identity, address, *, show_hint=False):
         raise HTTPException(429, "Vui lòng đợi trước khi yêu cầu mã mới.", headers={"Retry-After": "60"})
     code = f"{secrets.randbelow(1000000):06d}"
     if cfg.smtp_host:
-        delivered = await send_email(cfg, address, "Mã xác minh Shared Living",
-                                     f"Mã xác minh của bạn là {code}. Mã hết hạn sau 10 phút.")
+        subject = "Mã đặt lại mật khẩu Shared Living" if purpose == "reset" else "Mã xác minh Shared Living"
+        body = f"Mã của bạn là {code}. Mã hết hạn sau 10 phút. Nếu bạn không yêu cầu mã, hãy bỏ qua email này."
+        delivered = await send_email(cfg, address, subject, body)
         if not delivered:
             raise HTTPException(503, "Chưa thể gửi mã qua email. Vui lòng thử lại.")
-    await redis(request, "setex", key, 600, otp_key(cfg, "code", key + code))
+    await redis(request, "eval", STORE_CODE, 2, key, key + ":attempts", otp_key(cfg, "code", key + code))
     if not cfg.smtp_host:
         logger.warning("Development OTP [%s]: %s", purpose, code)
         if show_hint:
