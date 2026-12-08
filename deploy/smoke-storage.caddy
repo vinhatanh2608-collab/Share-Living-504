@@ -1,0 +1,4 @@
+https://localhost:9443 {
+	tls internal
+	reverse_proxy localstack:4566
+}

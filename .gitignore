@@ -10,3 +10,7 @@ backend/backups/
 *.sql.gz
 *.archive.gz
 /backend/.env.container
+/.env.production
+/.env.prod-smoke
+/.deploy-smoke-ca.crt
+/.deploy/

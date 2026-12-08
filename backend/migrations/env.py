@@ -30,7 +30,7 @@ else:
     if not url:
         from app.core.config import settings
 
-        url = settings.mysql_url
+        url = settings().mysql_url
     if context.is_offline_mode():
         context.configure(url=url, target_metadata=Base.metadata, literal_binds=True)
         with context.begin_transaction():

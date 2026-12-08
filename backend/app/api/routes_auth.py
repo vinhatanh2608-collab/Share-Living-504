@@ -17,7 +17,7 @@ legacy_router = APIRouter(prefix="/auth", tags=["legacy room"])
 
 
 @router.post("/login", response_model=Token)
-async def login(data: Login, request: Request):
+async def login(data: Login, request: Request, response: Response):
     state = request.app.state
     username = data.username if state.legacy_room else data.username.lower()
     cache = getattr(state, "cache", None)
@@ -38,6 +38,7 @@ async def login(data: Login, request: Request):
         await track("record")
         raise HTTPException(401, "Invalid credentials")
     await track("reset")
+    response.headers["Cache-Control"] = "no-store"
     return Token(access_token=issue(user.id, user.session_version))
 
 

@@ -1,14 +1,26 @@
 from functools import lru_cache
 import re
 from typing import Literal
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 from pydantic import AliasChoices, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from sqlalchemy.engine import make_url
+from sqlalchemy.exc import ArgumentError
+
+
+def strong_secret(value, minimum=24):
+    return bool(value and len(value.encode()) >= minimum and len(set(value)) >= 12
+                and value == value.strip() and not re.fullmatch(r"(.{1,24})\1+", value)
+                and not re.search(r"replace|change.?me|development|example|password|placeholder", value, re.I))
 
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore", hide_input_in_errors=True, populate_by_name=True)
     environment: Literal["development", "production"] = Field(default="development", validation_alias=AliasChoices("APP_ENV", "ENVIRONMENT"))
+    app_domain: str | None = None
+    debug: bool = False
+    mysql_root_password: SecretStr | None = None
+    mongo_initdb_root_password: SecretStr | None = None
     smtp_host: str = ""
     smtp_port: int = Field(default=587, ge=1, le=65535)
     smtp_user: str = ""
@@ -101,14 +113,44 @@ class Settings(BaseSettings):
         if self.environment == "development":
             self.cors_origins = list(dict.fromkeys([*self.cors_origins,
                 "http://127.0.0.1:1420", "http://localhost:1420"]))
+            return self
+        if self.debug:
+            raise ValueError("DEBUG must be off in production")
+        if not self.app_domain or not re.fullmatch(
+                r"(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]*", self.app_domain):
+            raise ValueError("Set APP_DOMAIN to a DNS hostname")
+        if self.cors_origins != [f"https://{self.app_domain}"]:
+            raise ValueError("Production CORS must be limited to https://APP_DOMAIN")
+        self.force_https = True
+        try:
+            mysql = make_url(self.mysql_url)
+            mongo = urlsplit(self.mongo_url)
+            redis = urlsplit(self.redis_url or "")
+            db_passwords = [mysql.password, unquote(mongo.password or ""), unquote(redis.password or "")]
+        except (ArgumentError, ValueError, TypeError):
+            raise ValueError("Invalid production database connection settings") from None
+        if (mysql.drivername != "mysql+aiomysql" or not mysql.host or not mysql.database or not mysql.username
+                or mysql.username.lower() == "root" or mongo.scheme not in {"mongodb", "mongodb+srv"}
+                or not mongo.hostname or not mongo.username or redis.scheme not in {"redis", "rediss"} or not redis.hostname):
+            raise ValueError("Configure authenticated MySQL, MongoDB and Redis connections")
+        roots = [secret.get_secret_value() for secret in (self.mysql_root_password, self.mongo_initdb_root_password)
+                 if secret is not None]
+        passwords = db_passwords + roots
+        if not all(strong_secret(value) for value in passwords) or len(set(passwords)) != len(passwords):
+            raise ValueError("Use distinct random database and Redis passwords of at least 24 bytes")
+        if (not strong_secret(self.s3_access_key.get_secret_value(), 16)
+                or not strong_secret(self.s3_secret_key.get_secret_value())):
+            raise ValueError("Set dedicated production S3 credentials")
         public_endpoint = self.s3_public_endpoint or self.s3_endpoint
-        if self.environment == "production" and any(origin.startswith("http:") for origin in self.cors_origins):
-            raise ValueError("Production CORS origins must use HTTPS or the native Tauri scheme")
-        if self.environment == "production" and (
+        if (
             not (self.s3_endpoint.startswith("https://") or self.s3_endpoint == "http://minio:9000")
             or not public_endpoint.startswith("https://")
+            or not self.s3_bucket.strip()
         ):
-            raise ValueError("Production needs HTTPS storage and a unique JWT key")
+            raise ValueError("Production needs a private bucket and HTTPS storage")
+        if self.smtp_host and (not self.smtp_use_tls or not self.smtp_user or not self.smtp_from
+                               or not self.smtp_password or not self.smtp_password.get_secret_value().strip()):
+            raise ValueError("Configured production SMTP requires TLS and sender credentials")
         return self
 
 

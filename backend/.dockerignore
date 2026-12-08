@@ -10,6 +10,8 @@
 !app/**/
 !app/**/*.py
 !scripts/
+scripts/**
 !scripts/seed.py
 !scripts/backup_db.py
 !scripts/restore_db.py
+!scripts/smoke_living.py

@@ -1,4 +1,5 @@
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from alembic import command
@@ -6,6 +7,21 @@ from alembic.config import Config
 from sqlalchemy import create_engine, inspect, text
 
 from app.models.archive import Base
+
+
+def test_upgrade_uses_application_database_url(tmp_path, monkeypatch):
+    from app.core import config as app_config
+
+    database = tmp_path / "configured.db"
+    monkeypatch.setattr(app_config, "settings", lambda: SimpleNamespace(mysql_url=f"sqlite+aiosqlite:///{database}"))
+    config = Config(Path(__file__).resolve().parents[1] / "alembic.ini")
+    command.upgrade(config, "head")
+    engine = create_engine(f"sqlite:///{database}")
+    try:
+        with engine.connect() as connection:
+            assert connection.scalar(text("SELECT version_num FROM alembic_version")) == "0002"
+    finally:
+        engine.dispose()
 
 
 def test_empty_database_migrates_to_head(tmp_path):

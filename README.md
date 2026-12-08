@@ -2,6 +2,8 @@
 
 Shared Living tracks personal income and spending, splits group expenses, and lets each creditor review payment receipts. The Windows desktop app uses the same API as the browser development build.
 
+For a hosted web deployment, see the [Linux VPS runbook](docs/DEPLOY.md).
+
 ## Start on Windows
 
 Install Docker Desktop with Docker Compose, Python 3.11+, and Node.js. Tauri also needs Rust, the Visual Studio C++ build tools, and WebView2. Run from the repository root in PowerShell.

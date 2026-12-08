@@ -140,7 +140,10 @@ async def lifespan(app):
 
 def create_app(legacy_room=None, config=None):
     cfg = config or settings()
-    app = FastAPI(title="Shared Living API", version="2.0.0", lifespan=lifespan)
+    public_docs = cfg.environment != "production"
+    app = FastAPI(title="Shared Living API", version="2.0.0", lifespan=lifespan, debug=cfg.debug,
+                  docs_url="/docs" if public_docs else None, redoc_url="/redoc" if public_docs else None,
+                  openapi_url="/openapi.json" if public_docs else None)
     app.state.config = cfg
     initialize_quota(app.state)
     app.state.legacy_room = cfg.legacy_room if legacy_room is None else legacy_room

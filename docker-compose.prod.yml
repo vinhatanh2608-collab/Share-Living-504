@@ -1,0 +1,246 @@
+name: shared-living
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: 10m
+    max-file: "3"
+
+x-runtime: &runtime
+  restart: unless-stopped
+  logging: *logging
+  init: true
+  security_opt: [no-new-privileges:true]
+
+x-app-env: &app-env
+  ENVIRONMENT: production
+  DEBUG: "false"
+  LEGACY_ROOM: "false"
+  FORCE_HTTPS: "true"
+  TRUST_PROXY: "true"
+  TRUSTED_PROXY_IPS: '["172.30.219.2"]'
+  APP_DOMAIN: ${APP_DOMAIN:?Set APP_DOMAIN}
+  CORS_ORIGINS: '["https://${APP_DOMAIN:?Set APP_DOMAIN}"]'
+  JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET}
+  OWNER_USERNAME: ${OWNER_USERNAME:?Set OWNER_USERNAME}
+  MYSQL_URL: mysql+aiomysql://sharedliving:${MYSQL_PASSWORD:?Set MYSQL_PASSWORD}@mysql:3306/dorm?charset=utf8mb4
+  MONGO_URL: mongodb://sharedliving:${MONGO_PASSWORD:?Set MONGO_PASSWORD}@mongo:27017/dorm?authSource=dorm
+  MONGO_DATABASE: dorm
+  REDIS_URL: redis://:${REDIS_PASSWORD:?Set REDIS_PASSWORD}@redis:6379/0
+  S3_BUCKET: ${S3_BUCKET:?Set S3_BUCKET}
+  S3_ENDPOINT: ${S3_ENDPOINT:?Set S3_ENDPOINT}
+  S3_PUBLIC_ENDPOINT: ${S3_PUBLIC_ENDPOINT:-${S3_ENDPOINT:?Set S3_ENDPOINT}}
+  S3_REGION: ${S3_REGION:-us-east-1}
+  S3_ACCESS_KEY: ${S3_ACCESS_KEY:?Set S3_ACCESS_KEY}
+  S3_SECRET_KEY: ${S3_SECRET_KEY:?Set S3_SECRET_KEY}
+
+services:
+  migrate:
+    <<: *runtime
+    image: shared-living-api:${RELEASE_TAG:-local}
+    build: ./backend
+    restart: "no"
+    command: ["python", "-m", "alembic", "upgrade", "head"]
+    environment:
+      <<: *app-env
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?Set MYSQL_ROOT_PASSWORD}
+      MONGO_INITDB_ROOT_PASSWORD: ${MONGO_ROOT_PASSWORD:?Set MONGO_ROOT_PASSWORD}
+    depends_on:
+      mysql:
+        condition: service_healthy
+    networks: [data]
+    mem_limit: 256m
+    cpus: 0.75
+
+  api:
+    <<: *runtime
+    image: shared-living-api:${RELEASE_TAG:-local}
+    pull_policy: never
+    environment:
+      <<: *app-env
+      BACKUP_DIRECTORY: /app/backups
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      SMTP_FROM: ${SMTP_FROM:-}
+      SMTP_USE_TLS: "true"
+    volumes:
+      - backup-archives:/app/backups:ro
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      mongo:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/live', timeout=2).close()"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 30s
+    networks: [edge, data]
+    mem_limit: 768m
+    cpus: 1.5
+
+  mysql:
+    <<: *runtime
+    image: mysql:8.4.13
+    command: ["--innodb-buffer-pool-size=256M", "--max-connections=60", "--binlog-expire-logs-seconds=604800"]
+    environment:
+      MYSQL_DATABASE: dorm
+      MYSQL_USER: sharedliving
+      MYSQL_ROOT_HOST: localhost
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?Set MYSQL_PASSWORD}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?Set MYSQL_ROOT_PASSWORD}
+    volumes:
+      - mysql-data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD-SHELL", 'MYSQL_PWD="$$MYSQL_PASSWORD" mysql --protocol=TCP -h 127.0.0.1 -u "$$MYSQL_USER" "$$MYSQL_DATABASE" -e "SELECT 1" >/dev/null']
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+    networks: [data]
+    mem_limit: 1g
+    cpus: 1.5
+
+  mongo:
+    <<: *runtime
+    image: mongo:7.0.50-jammy
+    command: ["--wiredTigerCacheSizeGB", "0.25"]
+    environment:
+      MONGO_INITDB_DATABASE: dorm
+      MONGO_INITDB_ROOT_USERNAME: admin
+      MONGO_INITDB_ROOT_PASSWORD: ${MONGO_ROOT_PASSWORD:?Set MONGO_ROOT_PASSWORD}
+      MONGO_PASSWORD: ${MONGO_PASSWORD:?Set MONGO_PASSWORD}
+    volumes:
+      - mongo-data:/data/db
+      - ./deploy/mongo-init.js:/docker-entrypoint-initdb.d/01-app-user.js:ro
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--host", "mongo", "--eval", "const d = db.getSiblingDB('dorm'); d.auth('sharedliving', process.env.MONGO_PASSWORD); quit(d.runCommand({ping:1}).ok === 1 ? 0 : 1)"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+    networks: [data]
+    mem_limit: 768m
+    cpus: 1
+
+  redis:
+    <<: *runtime
+    image: redis:7.4.12-alpine
+    # Keep the password out of redis-server argv. The official entrypoint drops privileges.
+    command:
+      - sh
+      - -ec
+      - |
+        case "$$REDIS_PASSWORD" in ''|*[!0-9a-fA-F]*) exit 1;; esac
+        umask 077
+        printf 'requirepass %s\n' "$$REDIS_PASSWORD" > /tmp/shared-living.conf
+        chown redis:redis /tmp/shared-living.conf
+        exec docker-entrypoint.sh redis-server /tmp/shared-living.conf --appendonly yes --maxmemory 96mb --maxmemory-policy volatile-lru
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?Set REDIS_PASSWORD}
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD-SHELL", 'REDISCLI_AUTH="$$REDIS_PASSWORD" redis-cli ping | grep -qx PONG']
+      interval: 10s
+      timeout: 3s
+      retries: 6
+    networks: [data]
+    mem_limit: 192m
+    cpus: 0.5
+
+  backup:
+    <<: *runtime
+    image: shared-living-backup:${RELEASE_TAG:-local}
+    build:
+      context: ./backend
+      dockerfile: Dockerfile.backup
+    environment:
+      MYSQL_URL: mysql+aiomysql://sharedliving:${MYSQL_PASSWORD:?Set MYSQL_PASSWORD}@mysql:3306/dorm?charset=utf8mb4
+      MONGO_URL: mongodb://sharedliving:${MONGO_PASSWORD:?Set MONGO_PASSWORD}@mongo:27017/dorm?authSource=dorm
+      MONGO_DATABASE: dorm
+      S3_BUCKET: ${S3_BUCKET:?Set S3_BUCKET}
+      S3_ENDPOINT: ${S3_ENDPOINT:?Set S3_ENDPOINT}
+      S3_REGION: ${S3_REGION:-us-east-1}
+      S3_ACCESS_KEY: ${S3_ACCESS_KEY:?Set S3_ACCESS_KEY}
+      S3_SECRET_KEY: ${S3_SECRET_KEY:?Set S3_SECRET_KEY}
+      BACKUP_DIRECTORY: /archives
+      BACKUP_MYSQL_ROUTINES: "false"
+      BACKUP_KEEP_DAILY: ${BACKUP_KEEP_DAILY:-14}
+      BACKUP_KEEP_WEEKLY: ${BACKUP_KEEP_WEEKLY:-4}
+      BACKUP_S3_BUCKET: ${BACKUP_S3_BUCKET:-}
+      BACKUP_S3_ENDPOINT: ${BACKUP_S3_ENDPOINT:-}
+      BACKUP_S3_ACCESS_KEY: ${BACKUP_S3_ACCESS_KEY:-}
+      BACKUP_S3_SECRET_KEY: ${BACKUP_S3_SECRET_KEY:-}
+      BACKUP_S3_PREFIX: ${BACKUP_S3_PREFIX:-backups}
+    volumes:
+      - backup-archives:/archives
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      mongo:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "test", "-w", "/archives"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+    networks: [egress, data]
+    mem_limit: 768m
+    cpus: 1
+
+  caddy:
+    <<: *runtime
+    image: shared-living-web:${RELEASE_TAG:-local}
+    build:
+      context: .
+      dockerfile: frontend/Dockerfile
+      args:
+        APP_DOMAIN: ${APP_DOMAIN:?Set APP_DOMAIN}
+        PUBLIC_STORAGE_ENDPOINT: ${S3_PUBLIC_ENDPOINT:-${S3_ENDPOINT:?Set S3_ENDPOINT}}
+    environment:
+      APP_DOMAIN: ${APP_DOMAIN:?Set APP_DOMAIN}
+      ACME_EMAIL: ${ACME_EMAIL:?Set ACME_EMAIL}
+    ports: ["80:80", "443:443", "443:443/udp"]
+    sysctls:
+      net.ipv4.ip_unprivileged_port_start: "0"
+    cap_drop: [ALL]
+    volumes:
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on:
+      api:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8081/health/live"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+    networks:
+      edge:
+        ipv4_address: 172.30.219.2
+    mem_limit: 192m
+    cpus: 1
+
+networks:
+  edge:
+    ipam:
+      config:
+        - subnet: 172.30.219.0/24
+          ip_range: 172.30.219.128/25
+  data:
+    internal: true
+  egress:
+
+volumes:
+  mysql-data:
+  mongo-data:
+  redis-data:
+  backup-archives:
+  caddy-data:
+  caddy-config:

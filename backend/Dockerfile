@@ -1,9 +1,14 @@
-FROM python:3.12-slim
+FROM python:3.12.16-slim-bookworm AS dependencies
 
-ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
-WORKDIR /app
+WORKDIR /build
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+RUN python -m venv /opt/venv && /opt/venv/bin/pip install --no-cache-dir -r requirements.txt
+
+FROM python:3.12.16-slim-bookworm
+
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PATH="/opt/venv/bin:$PATH"
+WORKDIR /app
+COPY --from=dependencies /opt/venv /opt/venv
 COPY app ./app
 COPY scripts ./scripts
 COPY alembic.ini .

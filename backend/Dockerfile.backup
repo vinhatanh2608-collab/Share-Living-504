@@ -1,13 +1,22 @@
-FROM mongo:7-jammy
+FROM mysql:8.4.13 AS mysql-tools
+RUN mkdir /client-libs \
+    && ldd /usr/bin/mysql | awk '$1 == "libncurses.so.6" { print $3 }' \
+    | xargs -r -I '{}' cp -L '{}' /client-libs/libncurses.so.6
 
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends mysql-client python3-venv \
-    && rm -rf /var/lib/apt/lists/* \
-    && python3 -m venv /opt/backup \
-    && /opt/backup/bin/pip install --no-cache-dir 'boto3>=1.37,<2' 'SQLAlchemy>=2,<2.1' 'python-dotenv>=1,<2' \
-    && command -v mysqldump && command -v mongodump && command -v mongorestore \
+FROM mongo:7.0.50-jammy AS mongo-tools
+
+FROM python:3.12.16-slim-bookworm AS dependencies
+RUN python -m venv /opt/backup \
+    && /opt/backup/bin/pip install --no-cache-dir 'boto3>=1.37,<2' 'SQLAlchemy>=2,<2.1' 'python-dotenv>=1,<2'
+
+FROM python:3.12.16-slim-bookworm
+COPY --from=mysql-tools /usr/bin/mysql /usr/bin/mysqldump /usr/local/bin/
+COPY --from=mysql-tools /client-libs/ /usr/local/lib/
+COPY --from=mongo-tools /usr/bin/mongodump /usr/bin/mongorestore /usr/local/bin/
+RUN ldconfig && mysql --version && mysqldump --version && mongodump --version && mongorestore --version \
     && install -d -o 10001 -g 10001 -m 0700 /archives
 WORKDIR /app
+COPY --from=dependencies /opt/backup /opt/backup
 COPY scripts/backup_db.py scripts/restore_db.py ./scripts/
 USER 10001:10001
 ENTRYPOINT ["/opt/backup/bin/python", "-m", "scripts.backup_db"]

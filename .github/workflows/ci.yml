@@ -59,7 +59,9 @@ jobs:
       - run: npm test
         if: '!cancelled()'
       - run: npm run build
+        id: build
         if: '!cancelled()'
       - run: npm run bundle:check
-      - run: npm audit --audit-level=high
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+      - run: npm audit --omit=dev --audit-level=high
         if: '!cancelled()'

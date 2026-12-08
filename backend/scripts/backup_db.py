@@ -115,9 +115,11 @@ def mysql_command(tool, config, options=()):
 
 
 def mysql_dump(target, config):
-    args, env = mysql_command("mysqldump", config, (
-        "--single-transaction", "--routines", "--triggers", "--quick", "--no-tablespaces",
-        "--set-gtid-purged=OFF", "--column-statistics=0"))
+    options = ["--single-transaction", "--triggers", "--quick", "--no-tablespaces",
+               "--set-gtid-purged=OFF", "--column-statistics=0"]
+    if config.get("BACKUP_MYSQL_ROUTINES", "true") == "true":
+        options.append("--routines")
+    args, env = mysql_command("mysqldump", config, options)
     run_command(args, target, env)
 
 

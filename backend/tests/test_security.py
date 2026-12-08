@@ -106,10 +106,40 @@ def test_ai_hourly_rate_limit(monkeypatch):
     assert response.status_code == 429 and int(response.headers["Retry-After"]) > 60
 
 
-def test_production_security_headers_and_untrusted_proxy_header():
+def production_settings_values():
+    from secrets import token_hex
+
     values = settings().model_dump()
-    values.update(environment="production", s3_endpoint="https://storage.example.net",
-                  s3_public_endpoint=None, cors_origins=["https://app.example.net"])
+    values.update(environment="production", app_domain="app.example.net", debug=False,
+                  mysql_url=f"mysql+aiomysql://app:{token_hex(24)}@mysql/dorm",
+                  mongo_url=f"mongodb://app:{token_hex(24)}@mongo/dorm",
+                  redis_url=f"redis://:{token_hex(24)}@redis/0",
+                  mysql_root_password=token_hex(32), mongo_initdb_root_password=token_hex(32),
+                  s3_endpoint="https://storage.example.net", s3_public_endpoint=None,
+                  s3_access_key=token_hex(32), s3_secret_key=token_hex(32),
+                  cors_origins=["https://app.example.net"])
+    return values
+
+
+@pytest.mark.parametrize("overrides", [
+    {"debug": True},
+    {"app_domain": None},
+    {"cors_origins": ["https://app.example.net", "https://other.example.net"]},
+    {"redis_url": "redis://redis/0"},
+    {"mysql_url": "mysql+aiomysql://app:placeholder@mysql/dorm"},
+    {"mongo_url": "mongodb://app:placeholder@mongo/dorm"},
+    {"jwt_secret": "change-me"},
+    {"mysql_root_password": "placeholder"},
+    {"s3_access_key": "development-only"},
+    {"s3_secret_key": ""},
+])
+def test_production_rejects_unsafe_configuration(overrides):
+    with pytest.raises(ValidationError):
+        Settings.model_validate({**production_settings_values(), **overrides})
+
+
+def test_production_security_headers_and_untrusted_proxy_header():
+    values = production_settings_values()
     with pytest.raises(ValidationError):
         Settings.model_validate({**values, "cors_origins": ["http://app.example.net"]})
     app = create_app(config=Settings.model_validate(values))
