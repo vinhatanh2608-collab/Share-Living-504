@@ -9,7 +9,7 @@ cryptography>=44
 motor>=3.7,<4
 boto3>=1.37,<2
 PyJWT>=2.10,<3
-passlib==1.7.4
+passlib==1.9.6
 bcrypt==4.0.1
 Pillow>=12,<14
 httpx>=0.28,<1
